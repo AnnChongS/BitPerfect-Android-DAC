@@ -606,7 +606,8 @@ bool UsbDacEngine::setHardwareVolumeDb(double db, std::string& outError) {
 
 void UsbDacEngine::setBufferDurationMs(int bufferMs) {
     int clamped = std::clamp(bufferMs, 60, 600);
-    bufferDurationMs_.store(clamped, std::memory_order_relaxed);
+    int prevMs = bufferDurationMs_.exchange(clamped, std::memory_order_relaxed);
+    bool toppedUp = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (hardwareConfigured_ && activeSampleRate_ > 0) {
@@ -614,9 +615,19 @@ void UsbDacEngine::setBufferDurationMs(int bufferMs) {
             size_t target = computeTargetBufferBytes(activeSampleRate_, fb);
             captureTargetBytes_.store(target, std::memory_order_relaxed);
             isoStreamer_.updateTargetBufferBytes(target);
+            if (clamped > prevMs && isoStreamer_.isRunning() &&
+                ringBuffer_.availableRead() < (target * 65u) / 100u) {
+                isoStreamer_.requestRebuffer();
+                toppedUp = true;
+            }
         }
     }
-    BP_LOGI("SPSC RingBuffer target duration set to %d ms", clamped);
+    if (toppedUp) {
+        BP_LOGI("SPSC RingBuffer target increased %d -> %d ms (auto-topping cushion to 75%%)",
+                prevMs, clamped);
+    } else {
+        BP_LOGI("SPSC RingBuffer target duration set to %d ms", clamped);
+    }
 }
 
 size_t UsbDacEngine::computeTargetBufferBytes(uint32_t sampleRate, size_t frameBytes) const {
@@ -944,7 +955,7 @@ bool UsbDacEngine::startSineTest(uint32_t sampleRate, int preferredBitDepth, std
     const size_t targetBufBytes = computeTargetBufferBytes(sampleRate, frameBytes);
     sineGen_.configure(sampleRate, altCopy.pcmFormat, altCopy.channels, 440.0, 0.0631);
 
-    const size_t prefillBytes = ((targetBufBytes * 60u) / 100u / frameBytes) * frameBytes;
+    const size_t prefillBytes = ((targetBufBytes * 75u) / 100u / frameBytes) * frameBytes;
     const size_t prefillFrames = prefillBytes / frameBytes;
     std::vector<uint8_t> prefillChunk(prefillFrames * frameBytes);
     sineGen_.generateFrames(prefillChunk.data(), prefillFrames);
@@ -1027,7 +1038,7 @@ bool UsbDacEngine::prepareCaptureStream(
     outConfig.altSetting = altCopy.altSetting;
     outConfig.pcmFormat = altCopy.pcmFormat;
 
-    BP_LOGI("Capture pipeline armed: DAC IF#%d Alt#%d %s @ %u Hz (waiting for >=60%% of %d ms pre-fill)",
+    BP_LOGI("Capture pipeline armed: DAC IF#%d Alt#%d %s @ %u Hz (waiting for >=75%% of %d ms pre-fill)",
             altCopy.interfaceNumber, altCopy.altSetting,
             uac::pcmFormatToString(altCopy.pcmFormat), sampleRate,
             bufferDurationMs_.load(std::memory_order_relaxed));
@@ -1086,7 +1097,9 @@ size_t UsbDacEngine::pushCapturedPcmFrames(const uint8_t* data, size_t frameCoun
         if (currentAvail < prevMin) {
             minSpscBytesSeen_.store(currentAvail, std::memory_order_relaxed);
         }
-        const size_t lowWatermark = (targetBytes * 10u) / 100u;
+        const size_t lowWatermark = burstMode
+            ? ((targetBytes * 25u) / 100u)
+            : ((targetBytes * 10u) / 100u);
         const size_t highWatermark = burstMode
             ? (targetBytes + (static_cast<size_t>(captureSampleRate_) * 900u / 1000u) * dacFrameBytes)
             : ((targetBytes * 92u) / 100u);
@@ -1151,12 +1164,11 @@ size_t UsbDacEngine::pushCapturedPcmFrames(const uint8_t* data, size_t frameCoun
 
     const size_t written = ringBuffer_.write(captureScratch_.data(), bytesToWrite);
 
-    // Pre-fill completion trigger: 75% for low-latency rhythm-game mode (<=85ms, absorbs 24ms DMA ring),
-    // 60% for Hi-Fi mode (>85ms, e.g. 60% of 250ms = 150ms, absorbs 48ms DMA ring inside 10%..92% deadband).
+    // Pre-fill completion trigger: 75% across all presets (e.g. 225ms for 300ms Hi-Fi default,
+    // 300ms for 400ms deep-buffer mode, 45ms for 60ms rhythm-game mode) so ExoPlayer / HyperOS
+    // DeepBuffer write bursts (up to ~250ms) never scrape 0ms on startup.
     if (prefilling && targetBytes > 0) {
-        const int curTargetMs = bufferDurationMs_.load(std::memory_order_relaxed);
-        const size_t prefillPct = (curTargetMs <= 85) ? 75u : 60u;
-        const size_t prefillThreshold = (targetBytes * prefillPct) / 100u;
+        const size_t prefillThreshold = (targetBytes * 75u) / 100u;
         if (ringBuffer_.availableRead() >= prefillThreshold) {
             std::lock_guard<std::mutex> lock(mutex_);
             if (captureArmed_.load(std::memory_order_acquire) &&
@@ -1319,7 +1331,8 @@ std::string UsbDacEngine::getTelemetryJson() const {
     const double volDb = currentVolumeDb_.load(std::memory_order_relaxed);
     const bool sineOn = sineRunning_.load(std::memory_order_relaxed);
     const bool capArmed = captureArmed_.load(std::memory_order_relaxed);
-    const bool capPrefill = capturePrefilling_.load(std::memory_order_relaxed);
+    const bool capPrefill = capturePrefilling_.load(std::memory_order_relaxed) ||
+                            isoStreamer_.isRebuildingBuffer();
     const uint64_t driftIns = driftInsertedFrames_.load(std::memory_order_relaxed);
     const uint64_t driftDrop = driftDroppedFrames_.load(std::memory_order_relaxed);
     const uint64_t zeroRuns = zeroDropoutRuns_.load(std::memory_order_relaxed);

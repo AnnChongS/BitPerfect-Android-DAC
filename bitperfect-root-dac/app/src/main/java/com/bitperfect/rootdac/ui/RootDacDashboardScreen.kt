@@ -81,6 +81,7 @@ import com.bitperfect.rootdac.usb.LogEntry
 import com.bitperfect.rootdac.usb.RootCaptureEngineMode
 import com.bitperfect.rootdac.usb.RootLoopbackBridgeState
 import com.bitperfect.rootdac.usb.SineTestPreset
+import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
 // Unified Deep Ocean Obsidian + Glacier Cyan + Mint Emerald Hi-Fi Palette
@@ -916,18 +917,40 @@ private fun RootSourceBridgeCard(
             "${compactDacTag(it.shortFormatTag)} · Alt#${it.altSetting}"
         } ?: if (connectionState is DacConnectionState.Connected) s.tileDacAlt0 else s.tileDacUnclaimed
 
+        var recentUnderrunFlash by remember { mutableStateOf(false) }
+        LaunchedEffect(telemetry.underruns, telemetry.streaming) {
+            if (!telemetry.streaming || telemetry.underruns == 0L) {
+                recentUnderrunFlash = false
+            } else {
+                recentUnderrunFlash = true
+                delay(5000L)
+                recentUnderrunFlash = false
+            }
+        }
+
         val bufMainText = if (telemetry.streaming || telemetry.captureMode) {
             "${telemetry.bufferedMs.roundToInt()} ms"
         } else {
             "-- ms"
         }
+        val bufRecoveredHealthy = telemetry.streaming &&
+            telemetry.underruns > 0L &&
+            telemetry.transferErrors == 0L &&
+            !telemetry.capturePrefilling &&
+            !recentUnderrunFlash &&
+            telemetry.bufferedMs >= 30.0
         val bufSubText = when {
+            telemetry.capturePrefilling -> s.tileBufPrefilling
             telemetry.streaming && telemetry.underruns == 0L && telemetry.transferErrors == 0L ->
                 if (bridgeState.submixRateCapped) s.tileBufCapped48k else s.tileBufBitPerfect
-            telemetry.capturePrefilling -> s.tileBufPrefilling
+            bufRecoveredHealthy -> s.tileBufHealed(telemetry.underruns)
             telemetry.streaming -> s.tileBufUnderrun(telemetry.underruns)
             else -> s.tileBufIdle
         }
+        val bufHighlight = telemetry.streaming &&
+            telemetry.transferErrors == 0L &&
+            !telemetry.capturePrefilling &&
+            (telemetry.underruns == 0L || bufRecoveredHealthy)
 
         Row(
             modifier = Modifier
@@ -953,7 +976,7 @@ private fun RootSourceBridgeCard(
                 label = s.tileBufLabel,
                 value = bufMainText,
                 sub = bufSubText,
-                highlight = telemetry.streaming && telemetry.underruns == 0L,
+                highlight = bufHighlight,
                 modifier = Modifier.weight(1f)
             )
         }

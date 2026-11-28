@@ -24,7 +24,7 @@ android {
         minSdk = 34
         targetSdk = 36
         versionCode = 12
-        versionName = "1.1.0-beta2"
+        versionName = "1.1.0-beta3"
 
         ndk {
             // Target physical Android 14-17 arm64-v8a devices

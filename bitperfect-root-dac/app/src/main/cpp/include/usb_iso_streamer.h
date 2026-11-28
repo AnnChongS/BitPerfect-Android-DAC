@@ -209,6 +209,8 @@ public:
     void stop();
 
     bool isRunning() const { return running_.load(std::memory_order_acquire); }
+    bool isRebuildingBuffer() const { return rebuildingBuffer_.load(std::memory_order_acquire); }
+    void requestRebuffer() { rebufferRequested_.store(true, std::memory_order_release); }
     StreamTelemetry telemetry() const;
     void updateTargetBufferBytes(size_t bytes) {
         targetBufferBytes_.store(bytes, std::memory_order_relaxed);
@@ -250,6 +252,8 @@ private:
 
     std::atomic<bool> running_{false};
     std::atomic<bool> stopRequested_{false};
+    std::atomic<bool> rebuildingBuffer_{false};
+    std::atomic<bool> rebufferRequested_{false};
     std::atomic<int> inFlightCount_{0};
     std::atomic<uint64_t> packetsSubmitted_{0};
     std::atomic<uint64_t> transferErrors_{0};

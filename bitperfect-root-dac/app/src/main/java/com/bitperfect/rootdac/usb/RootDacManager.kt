@@ -276,7 +276,7 @@ class RootDacManager(context: Context) {
     private val _volumeDb = MutableStateFlow(0.0)
     val volumeDb: StateFlow<Double> = _volumeDb.asStateFlow()
 
-    private val _bufferDurationMs = MutableStateFlow(250)
+    private val _bufferDurationMs = MutableStateFlow(300)
     val bufferDurationMs: StateFlow<Int> = _bufferDurationMs.asStateFlow()
 
     /** 0 = Auto match source bit-depth (16/24/32-bit), 24 = S24_3LE (Alt#2), 32 = S32_LE (Alt#3) */
@@ -1461,6 +1461,8 @@ class RootDacManager(context: Context) {
                 _telemetry.value = tel
                 if (!tel.streaming) {
                     lastReportedUnderruns = 0L
+                } else if (tel.underruns < lastReportedUnderruns) {
+                    lastReportedUnderruns = tel.underruns
                 } else if (tel.underruns > lastReportedUnderruns) {
                     val now = System.currentTimeMillis()
                     if (now - lastUnderrunLogAt >= 2000L) {
@@ -1470,7 +1472,7 @@ class RootDacManager(context: Context) {
                         appendLog(
                             2,
                             "C++",
-                            "[UNDERRUN] SPSC 欠载 +$delta (累计=${tel.underruns}), 缓冲=${"%.1f".format(tel.bufferedMs)}ms"
+                            "[UNDERRUN] 检测到 SPSC 缓冲耗尽 (+$delta 次 / 累计=${tel.underruns})，已自动触发静默蓄水恢复至 75% 目标水位 (当前=${"%.1f".format(tel.bufferedMs)}ms)"
                         )
                     }
                 }

@@ -153,6 +153,8 @@ bool UsbIsoStreamer::start(
     maxCallbackGapUs_.store(0, std::memory_order_relaxed);
     lastOutCallbackNs_ = 0;
     inFlightCount_.store(0, std::memory_order_relaxed);
+    rebuildingBuffer_.store(false, std::memory_order_relaxed);
+    rebufferRequested_.store(false, std::memory_order_relaxed);
     stopRequested_.store(false, std::memory_order_release);
     running_.store(true, std::memory_order_release);
 
@@ -345,17 +347,60 @@ void UsbIsoStreamer::fillAndSubmitOutSlot(TransferSlot* slot) {
     uint8_t* dst = slot->buffer.data();
     size_t totalBytes = 0;
 
-    // Pack microframe packets contiguously (matches Linux usbfs USBDEVFS_SUBMITURB ISO layout)
-    for (int p = 0; p < numIsoPacketsPerUrb_; ++p) {
-        const uint32_t pktBytes = pacer_.nextPacketBytes();
-        const size_t got = ringBuffer_->read(dst, pktBytes);
-        if (got < pktBytes) {
-            std::memset(dst + got, 0, pktBytes - got);
-            isoUnderruns_.fetch_add(1, std::memory_order_relaxed);
+    // Self-healing SPSC re-buffer gate (lock-free, zero URB teardown, zero DAC unlock):
+    // When the buffer ever depletes (or user raises target buffer duration live), hold USB
+    // output on clean digital silence without draining ringBuffer_ until the cushion refills
+    // back to 75% of targetBufferBytes_. Prevents permanent 0ms sawtooth underrun death spirals!
+    bool rebuilding = rebuildingBuffer_.load(std::memory_order_relaxed);
+    if (rebufferRequested_.exchange(false, std::memory_order_acq_rel)) {
+        rebuilding = true;
+        rebuildingBuffer_.store(true, std::memory_order_release);
+    }
+
+    if (rebuilding) {
+        const size_t target = targetBufferBytes_.load(std::memory_order_relaxed);
+        size_t resumeThreshold = (target * 75u) / 100u;
+        if (frameBytes_ > 0) {
+            resumeThreshold = (resumeThreshold / frameBytes_) * frameBytes_;
         }
-        xfer->iso_packet_desc[p].length = pktBytes;
-        dst += pktBytes;
-        totalBytes += pktBytes;
+        const size_t minThreshold = static_cast<size_t>(frameBytes_) * 64u;
+        const size_t maxThreshold = (ringBuffer_->capacity() * 3u) / 4u;
+        resumeThreshold = std::clamp(resumeThreshold, minThreshold, maxThreshold);
+
+        if (ringBuffer_->availableRead() >= resumeThreshold) {
+            rebuilding = false;
+            rebuildingBuffer_.store(false, std::memory_order_release);
+        }
+    }
+
+    // Pack microframe packets contiguously (matches Linux usbfs USBDEVFS_SUBMITURB ISO layout)
+    if (rebuilding) {
+        for (int p = 0; p < numIsoPacketsPerUrb_; ++p) {
+            const uint32_t pktBytes = pacer_.nextPacketBytes();
+            std::memset(dst, 0, pktBytes);
+            xfer->iso_packet_desc[p].length = pktBytes;
+            dst += pktBytes;
+            totalBytes += pktBytes;
+        }
+    } else {
+        bool underrunHitThisUrb = false;
+        for (int p = 0; p < numIsoPacketsPerUrb_; ++p) {
+            const uint32_t pktBytes = pacer_.nextPacketBytes();
+            if (underrunHitThisUrb) {
+                std::memset(dst, 0, pktBytes);
+            } else {
+                const size_t got = ringBuffer_->read(dst, pktBytes);
+                if (got < pktBytes) {
+                    std::memset(dst + got, 0, pktBytes - got);
+                    isoUnderruns_.fetch_add(1, std::memory_order_relaxed);
+                    rebuildingBuffer_.store(true, std::memory_order_release);
+                    underrunHitThisUrb = true;
+                }
+            }
+            xfer->iso_packet_desc[p].length = pktBytes;
+            dst += pktBytes;
+            totalBytes += pktBytes;
+        }
     }
     xfer->length = static_cast<int>(totalBytes);
 

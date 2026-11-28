@@ -193,7 +193,7 @@ private:
     uint32_t driftCooldownBlocks_{0};
     bool prevBlockHadAudio_{false};
 
-    std::atomic<int> bufferDurationMs_{250};
+    std::atomic<int> bufferDurationMs_{300};
     std::atomic<double> currentVolumeDb_{0.0};
 };
 
