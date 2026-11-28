@@ -24,7 +24,9 @@ data class ActiveCaptureConfig(
     val nativeFormatCode: Int,
     val bytesPerSample: Int,
     val channels: Int = 2,
-    val recordBufferBytes: Int = 0
+    val recordBufferBytes: Int = 0,
+    val targetUid: Int? = null,
+    val lowLatencyMode: Boolean = false
 )
 
 /**
@@ -57,8 +59,9 @@ class RootLoopbackPipeline(
         get() = running.get()
 
     fun startCapture(
-        targetUid: Int,
+        targetUid: Int?,
         sampleRate: Int,
+        lowLatencyMode: Boolean = false,
         onCaptureThreadStarted: (tid: Int) -> Unit,
         onFatalError: (String) -> Unit
     ): Result<ActiveCaptureConfig> {
@@ -69,12 +72,15 @@ class RootLoopbackPipeline(
             return Result.failure(IllegalStateException("无法获取当前 APK 路径 (sourceDir 为空)"))
         }
 
+        val effectiveTargetUid = targetUid?.takeIf { it > 0 } ?: -1
+        val selfUid = AndroidProcess.myUid()
+        val lowLatFlag = if (lowLatencyMode) 1 else 0
         val escapedApk = apkPath.replace("'", "'\"'\"'")
         val shellCmd = "APP_PROC=/system/bin/app_process64; " +
             "[ -x \"\$APP_PROC\" ] || APP_PROC=/system/bin/app_process; " +
             "CLASSPATH='$escapedApk' exec \"\$APP_PROC\" /system/bin " +
             "--nice-name=bitperfect_rootdac_loopback " +
-            "${RootLoopbackDaemon::class.java.name} $targetUid $sampleRate"
+            "${RootLoopbackDaemon::class.java.name} $effectiveTargetUid $sampleRate $selfUid $lowLatFlag"
 
         val proc = try {
             ProcessBuilder("su", "-c", shellCmd)
@@ -122,7 +128,8 @@ class RootLoopbackPipeline(
         val rdThread = Thread({
             readLoop(
                 proc = proc,
-                targetUid = targetUid,
+                targetUid = targetUid?.takeIf { it > 0 },
+                lowLatencyMode = lowLatencyMode,
                 handshakeLatch = handshakeLatch,
                 handshakeResult = handshakeResult,
                 lastErrLine = lastErrLine,
@@ -194,7 +201,8 @@ class RootLoopbackPipeline(
 
     private fun readLoop(
         proc: Process,
-        targetUid: Int,
+        targetUid: Int?,
+        lowLatencyMode: Boolean,
         handshakeLatch: CountDownLatch,
         handshakeResult: AtomicReference<Result<ActiveCaptureConfig>?>,
         lastErrLine: AtomicReference<String>,
@@ -234,16 +242,20 @@ class RootLoopbackPipeline(
                 nativeFormatCode = nativeFmtCode,
                 bytesPerSample = bytesPerSample,
                 channels = CHANNELS,
-                recordBufferBytes = recordBufBytes
+                recordBufferBytes = recordBufBytes,
+                targetUid = targetUid,
+                lowLatencyMode = lowLatencyMode
             )
 
             handshakeResult.set(Result.success(cfg))
             handshakeDone = true
             handshakeLatch.countDown()
 
+            val scopeTag = targetUid?.let { "单应用 UID=$it" } ?: "全局媒体/音游追踪"
+            val latTag = if (lowLatencyMode) "音游低延迟" else "Hi-Fi 抗抖动"
             onLog(
                 1,
-                "Root 独占环回已就绪: UID=$targetUid | $actualRate Hz | ${cfg.encodingName} | " +
+                "Root 独占环回已就绪: $scopeTag | $actualRate Hz | $latTag | ${cfg.encodingName} | " +
                     "AudioRecordBuf=${recordBufBytes}B | daemonTid=$daemonCaptureTid (无 DEEP_BUFFER / 扬声器静音)"
             )
             if (daemonCaptureTid > 0) {
@@ -332,7 +344,7 @@ class RootLoopbackPipeline(
                         warnedSilence = true
                         onLog(
                             2,
-                            "提示: Root 独占环回已连续 3.6 秒收到静音。请确认 Apple Music 正在播放（如刚启动直通，可暂停再播放或切一首歌触发音轨重路由）。"
+                            "提示: Root 独占环回已连续收到静音。请确认目标音乐或音游应用正在播放（如刚启动直通，可暂停再播放或切一首歌触发音轨重路由）。"
                         )
                     }
                 } else if (consecutiveZeroBlocks > 0) {

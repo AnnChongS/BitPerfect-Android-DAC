@@ -93,6 +93,7 @@ public final class AppleMusicAudioTrackHook implements IXposedHookLoadPackage {
     private static volatile int lastSentConfigTrackId = 0;
     private static volatile int lastSentSampleRate = 0;
     private static volatile byte lastSentFormatCode = 0;
+    private static volatile String currentPackageName = TARGET_PACKAGE;
     private static volatile String currentProcessName = TARGET_PACKAGE;
 
     private static final ArrayBlockingQueue<OutboundPacket> SEND_QUEUE =
@@ -284,9 +285,22 @@ public final class AppleMusicAudioTrackHook implements IXposedHookLoadPackage {
         }
     }
 
+    private static boolean isExcludedSystemOrSelfPackage(String pkg) {
+        if (pkg == null || pkg.isEmpty()) return true;
+        return "android".equals(pkg)
+                || "system".equals(pkg)
+                || "com.android.systemui".equals(pkg)
+                || "com.android.phone".equals(pkg)
+                || "com.bitperfect.rootdac".equals(pkg)
+                || "com.bitperfect.usbbridge".equals(pkg);
+    }
+
     @Override
     public void handleLoadPackage(final XC_LoadPackage.LoadPackageParam lpparam) {
-        if (lpparam == null || !TARGET_PACKAGE.equals(lpparam.packageName)) {
+        if (lpparam == null || isExcludedSystemOrSelfPackage(lpparam.packageName)) {
+            return;
+        }
+        if (Process.myUid() < Process.FIRST_APPLICATION_UID) {
             return;
         }
         if (!HOOK_INSTALLED.compareAndSet(false, true)) {
@@ -294,10 +308,14 @@ public final class AppleMusicAudioTrackHook implements IXposedHookLoadPackage {
         }
 
         try {
-            currentProcessName = (lpparam.processName != null) ? lpparam.processName : TARGET_PACKAGE;
+            currentPackageName = lpparam.packageName;
+            currentProcessName = (lpparam.processName != null && !lpparam.processName.isEmpty())
+                    ? lpparam.processName
+                    : lpparam.packageName;
             final int myPid = Process.myPid();
-            String banner = "[BitPerfectRootDAC] LSPosed v2.0.3 Anti-60s-SilenceKill Hook active in "
-                    + currentProcessName + " (pid=" + myPid + ")";
+            String banner = "[BitPerfectRootDAC] LSPosed v2.1.0 Universal Multi-App Hook active in "
+                    + currentProcessName + " (pkg=" + currentPackageName + ", pid=" + myPid
+                    + ", uid=" + Process.myUid() + ")";
             XposedBridge.log(banner);
             Log.i(TAG, banner);
 
@@ -941,6 +959,9 @@ public final class AppleMusicAudioTrackHook implements IXposedHookLoadPackage {
         String meta = "enc=" + encodingToName(androidEncoding)
                 + ";rawCh=" + rawChannels
                 + ";pid=" + Process.myPid()
+                + ";uid=" + Process.myUid()
+                + ";pkg=" + currentPackageName
+                + ";proc=" + currentProcessName
                 + ";route=" + st.lastRouteSummary + ",ultrasonicAnchor";
         byte[] payload = meta.getBytes(StandardCharsets.UTF_8);
         enqueuePacket(new OutboundPacket(
@@ -1009,7 +1030,8 @@ public final class AppleMusicAudioTrackHook implements IXposedHookLoadPackage {
                     );
 
                     int myPid = Process.myPid();
-                    byte[] helloBytes = ("pid=" + myPid + ";proc=" + currentProcessName)
+                    byte[] helloBytes = ("pid=" + myPid + ";uid=" + Process.myUid()
+                            + ";pkg=" + currentPackageName + ";proc=" + currentProcessName)
                             .getBytes(StandardCharsets.UTF_8);
                     writePacket(out, new OutboundPacket(
                             MSG_HELLO, (byte) 0, (byte) 0, (byte) 2, 0, myPid,

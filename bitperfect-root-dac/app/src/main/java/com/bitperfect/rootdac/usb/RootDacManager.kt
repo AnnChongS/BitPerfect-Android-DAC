@@ -10,13 +10,19 @@ import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbDeviceConnection
 import android.hardware.usb.UsbInterface
 import android.hardware.usb.UsbManager
+import android.media.AudioManager
+import android.os.SystemClock
 import android.util.Log
+import android.view.KeyEvent
 import androidx.core.content.ContextCompat
 import com.bitperfect.rootdac.BuildConfig
 import com.bitperfect.rootdac.capture.ActiveCaptureConfig
+import com.bitperfect.rootdac.capture.InstalledAppScanner
+import com.bitperfect.rootdac.capture.InstalledAudioApp
 import com.bitperfect.rootdac.capture.LspConnectionStatus
 import com.bitperfect.rootdac.capture.LspDirectServer
 import com.bitperfect.rootdac.capture.LspSourceFormatEvent
+import com.bitperfect.rootdac.capture.ResolvedUidApp
 import com.bitperfect.rootdac.capture.RootLoopbackPipeline
 import com.bitperfect.rootdac.i18n.AppLanguageManager
 import com.bitperfect.rootdac.nativebridge.CaptureHardwareResult
@@ -26,6 +32,11 @@ import com.bitperfect.rootdac.nativebridge.NativeIsoThreadListener
 import com.bitperfect.rootdac.nativebridge.NativeLogListener
 import com.bitperfect.rootdac.nativebridge.NativeUsbAudioBridge
 import com.bitperfect.rootdac.nativebridge.StreamTelemetry
+import com.bitperfect.rootdac.platform.SocCompatibilityProfile
+import com.bitperfect.rootdac.platform.SocVendor
+import com.bitperfect.rootdac.platform.UsbConnectionTopology
+import com.bitperfect.rootdac.platform.UsbTopologyDetector
+import com.bitperfect.rootdac.platform.UsbTopologyInfo
 import com.bitperfect.rootdac.root.AppleMusicSpecSniffer
 import com.bitperfect.rootdac.root.DetectedAudioSpec
 import com.bitperfect.rootdac.root.RemoteSubmixProfile
@@ -52,6 +63,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -60,8 +72,18 @@ enum class RootCaptureEngineMode {
     /** LSPosed in-process AudioTrack hook -> True 16/24/32-bit 44.1k..192kHz Bit-Perfect (ZERO r_submix cap) */
     LSPOSED_DIRECT,
 
-    /** Root AudioPolicy (ROUTE_FLAG_LOOP_BACK) fallback -> No LSPosed required, capped by ROM r_submix (48kHz) */
+    /** Root AudioPolicy (ROUTE_FLAG_LOOP_BACK, NO RENDER) -> Works for ALL apps & rhythm games without LSPosed */
     ROOT_SUBMIX_LOOPBACK
+}
+
+enum class CaptureScopeMode(val code: String) {
+    GLOBAL_MEDIA("global"),
+    SINGLE_APP("single");
+
+    companion object {
+        fun fromCode(code: String?): CaptureScopeMode =
+            entries.firstOrNull { it.code == code } ?: GLOBAL_MEDIA
+    }
 }
 
 data class LogEntry(
@@ -76,7 +98,10 @@ data class DiscoveredUsbAudioDevice(
     val displayName: String,
     val vidPid: String,
     val hasPermission: Boolean,
-    val audioInterfaceCount: Int
+    val audioInterfaceCount: Int,
+    val topologyInfo: UsbTopologyInfo,
+    val isBlockedDirectXring: Boolean = false,
+    val isXringHubWarning: Boolean = false
 )
 
 data class SineTestPreset(
@@ -88,8 +113,9 @@ data class SineTestPreset(
 data class RootLoopbackBridgeState(
     val active: Boolean = false,
     val engineMode: RootCaptureEngineMode = RootCaptureEngineMode.LSPOSED_DIRECT,
+    val captureScopeMode: CaptureScopeMode = CaptureScopeMode.GLOBAL_MEDIA,
+    val targetUid: Int? = null,
     val statusMessage: String = "待机",
-    val appleMusicUid: Int = -1,
     val sourceSpec: DetectedAudioSpec? = null,
     val sourceEncodingTag: String = "",
     val dacHardware: CaptureHardwareResult? = null,
@@ -103,18 +129,19 @@ data class RootLoopbackBridgeState(
         val dac = dacHardware ?: return null
         val srcKhz = "%.1f kHz".format(src.sampleRate / 1000.0)
         val dacKhz = "%.1f kHz".format(dac.dacSampleRate / 1000.0)
+        val appPrefix = src.appLabel?.takeIf { it.isNotBlank() }?.let { "$it · " } ?: ""
         val encSuffix = if (sourceEncodingTag.isNotBlank()) " ($sourceEncodingTag)" else ""
-        return when {
+        return appPrefix + when {
             engineMode == RootCaptureEngineMode.LSPOSED_DIRECT && isBitPerfectRateMatch ->
-                "Source: ${src.bitDepth}-bit / $srcKhz$encSuffix → DAC: ${dac.shortFormatTag} / $dacKhz [1:1 Bit-Perfect]"
+                "${src.bitDepth}-bit/$srcKhz$encSuffix -> ${dac.shortFormatTag}/$dacKhz [1:1 Bit-Perfect]"
             engineMode == RootCaptureEngineMode.LSPOSED_DIRECT ->
-                "Source: ${src.bitDepth}-bit / $srcKhz$encSuffix → DAC: ${dac.shortFormatTag} / $dacKhz [LSPosed 直截]"
+                "${src.bitDepth}-bit/$srcKhz$encSuffix -> ${dac.shortFormatTag}/$dacKhz [LSPosed 直截]"
             submixRateCapped ->
-                "Source: ${src.bitDepth}-bit / $srcKhz → r_submix $dacKhz → DAC: ${dac.shortFormatTag} / $dacKhz (48k 上限)"
+                "${src.bitDepth}-bit/$srcKhz -> r_submix $dacKhz -> ${dac.shortFormatTag}/$dacKhz (Int)"
             isBitPerfectRateMatch ->
-                "Source: ${src.bitDepth}-bit / $srcKhz → DAC: ${dac.shortFormatTag} / $dacKhz (Zero-SRC)"
+                "${src.bitDepth}-bit/$srcKhz -> ${dac.shortFormatTag}/$dacKhz (Zero-SRC)"
             else ->
-                "Source: ${src.bitDepth}-bit / $srcKhz → DAC: ${dac.shortFormatTag} / $dacKhz (Rate-Mapped)"
+                "${src.bitDepth}-bit/$srcKhz -> ${dac.shortFormatTag}/$dacKhz (Rate-Mapped)"
         }
     }
 }
@@ -128,6 +155,14 @@ sealed class DacConnectionState {
         val profile: DacProfile,
         val fullReport: String
     ) : DacConnectionState()
+
+    data class BlockedBySoc(
+        val displayName: String,
+        val vidPid: String,
+        val topologyDetail: String,
+        val circuitBreakerTripped: Boolean = false
+    ) : DacConnectionState()
+
     data class Error(val message: String) : DacConnectionState()
 }
 
@@ -142,28 +177,50 @@ class RootDacManager(context: Context) {
 
     companion object {
         private const val TAG = "RootDacManager"
+        private const val PREFS_NAME = "bitperfect_root_universal_prefs"
+        private const val KEY_CAPTURE_SCOPE = "capture_scope_mode"
+        private const val KEY_SELECTED_APP_PKG = "selected_app_pkg"
         private const val ACTION_USB_PERMISSION = "com.bitperfect.rootdac.ACTION_USB_PERMISSION"
         private const val USB_AUDIO_SUBCLASS_CONTROL = 1
         private const val USB_AUDIO_SUBCLASS_STREAMING = 2
-        private const val MAX_LOG_LINES = 600
+        private const val MAX_LOG_LINES = 650
         private const val VOLUME_DEBOUNCE_MS = 35L
+        private const val LOW_LATENCY_THRESHOLD_MS = 85
     }
 
     private val appContext = context.applicationContext
+    private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val usbManager = appContext.getSystemService(Context.USB_SERVICE) as UsbManager
+    private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val timeFormat = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
+
+    val socProfile: SocCompatibilityProfile = SocCompatibilityProfile.detect()
 
     private val reconfigureMutex = Mutex()
 
     @Volatile
     private var activeSession: ActiveUsbSession? = null
+
     @Volatile
     private var lastAppliedVolumeDb: Double = Double.NaN
-    @Volatile
-    private var remoteSubmixProfile: RemoteSubmixProfile? = null
+
     @Volatile
     private var pendingAutoStartBridge = false
+
+    // Xiaomi XRING Direct-USB Protection & Runtime ADSP-Reset Circuit Breaker
+    @Volatile
+    private var lastXringClaimStartMs: Long = 0L
+
+    @Volatile
+    private var xringAdspCircuitBreakerTripped: Boolean = false
+
+    @Volatile
+    private var xringDirectOverrideUnlocked: Boolean = false
+
+    @Volatile
+    private var lastLoggedXringBlockKey: String = ""
+
     private var receiversRegistered = false
     private var telemetryJob: Job? = null
 
@@ -188,14 +245,43 @@ class RootDacManager(context: Context) {
     val snifferStatus: StateFlow<SnifferStatus> = specSniffer.status
     val lspStatus: StateFlow<LspConnectionStatus> = lspDirectServer.status
 
+    private val _remoteSubmixProfile = MutableStateFlow<RemoteSubmixProfile?>(null)
+    val remoteSubmixProfile: StateFlow<RemoteSubmixProfile?> = _remoteSubmixProfile.asStateFlow()
+
     private val _engineMode = MutableStateFlow(RootCaptureEngineMode.LSPOSED_DIRECT)
     val engineMode: StateFlow<RootCaptureEngineMode> = _engineMode.asStateFlow()
+
+    private val _captureScopeMode = MutableStateFlow(
+        CaptureScopeMode.fromCode(prefs.getString(KEY_CAPTURE_SCOPE, CaptureScopeMode.GLOBAL_MEDIA.code))
+    )
+    val captureScopeMode: StateFlow<CaptureScopeMode> = _captureScopeMode.asStateFlow()
+
+    private val _selectedApp = MutableStateFlow<InstalledAudioApp?>(null)
+    val selectedApp: StateFlow<InstalledAudioApp?> = _selectedApp.asStateFlow()
+
+    private val _installedApps = MutableStateFlow<List<InstalledAudioApp>>(emptyList())
+    val installedApps: StateFlow<List<InstalledAudioApp>> = _installedApps.asStateFlow()
+
+    private val _isScanningApps = MutableStateFlow(false)
+    val isScanningApps: StateFlow<Boolean> = _isScanningApps.asStateFlow()
+
+    private val _trackedPlayer = MutableStateFlow<ResolvedUidApp?>(null)
+    val trackedPlayer: StateFlow<ResolvedUidApp?> = _trackedPlayer.asStateFlow()
 
     private val _discoveredDevices = MutableStateFlow<List<DiscoveredUsbAudioDevice>>(emptyList())
     val discoveredDevices: StateFlow<List<DiscoveredUsbAudioDevice>> = _discoveredDevices.asStateFlow()
 
     private val _connectionState = MutableStateFlow<DacConnectionState>(DacConnectionState.Disconnected)
     val connectionState: StateFlow<DacConnectionState> = _connectionState.asStateFlow()
+
+    private val _xringHubDisclaimerActive = MutableStateFlow(false)
+    val xringHubDisclaimerActive: StateFlow<Boolean> = _xringHubDisclaimerActive.asStateFlow()
+
+    private val _xringHubDisclaimerAccepted = MutableStateFlow(false)
+    val xringHubDisclaimerAccepted: StateFlow<Boolean> = _xringHubDisclaimerAccepted.asStateFlow()
+
+    private val _xringDirectOverrideActive = MutableStateFlow(false)
+    val xringDirectOverrideActive: StateFlow<Boolean> = _xringDirectOverrideActive.asStateFlow()
 
     private val _telemetry = MutableStateFlow(StreamTelemetry())
     val telemetry: StateFlow<StreamTelemetry> = _telemetry.asStateFlow()
@@ -209,7 +295,7 @@ class RootDacManager(context: Context) {
     private val _volumeDb = MutableStateFlow(0.0)
     val volumeDb: StateFlow<Double> = _volumeDb.asStateFlow()
 
-    private val _bufferDurationMs = MutableStateFlow(300)
+    private val _bufferDurationMs = MutableStateFlow(250)
     val bufferDurationMs: StateFlow<Int> = _bufferDurationMs.asStateFlow()
 
     /** 0 = Auto match source bit-depth (16/24/32-bit), 24 = S24_3LE (Alt#2), 32 = S32_LE (Alt#3) */
@@ -271,7 +357,21 @@ class RootDacManager(context: Context) {
                 UsbManager.ACTION_USB_DEVICE_DETACHED -> {
                     val dev = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
                     appendLog(2, "KT", "检测到 USB 设备拔出: ${dev?.let(::deviceDisplayName) ?: "unknown"}")
+                    val elapsedSinceClaim = SystemClock.elapsedRealtime() - lastXringClaimStartMs
+                    if (socProfile.vendor == SocVendor.XRING && lastXringClaimStartMs > 0L && elapsedSinceClaim in 0L..3500L) {
+                        xringAdspCircuitBreakerTripped = true
+                        xringDirectOverrideUnlocked = false
+                        _xringDirectOverrideActive.value = false
+                        appendLog(
+                            3,
+                            "XRING-GUARD",
+                            "检测到接管 USB 后 ${elapsedSinceClaim}ms 内发生断连（玄戒内核 ADSP 总线复位），已自动熔断重新上锁以防死机！"
+                        )
+                    }
+                    _xringHubDisclaimerAccepted.value = false
                     if (dev != null && activeSession?.device?.deviceId == dev.deviceId) {
+                        xringDirectOverrideUnlocked = false
+                        _xringDirectOverrideActive.value = false
                         disconnect("USB DAC 已物理拔出")
                     }
                     refreshDevices()
@@ -294,11 +394,30 @@ class RootDacManager(context: Context) {
     fun start() {
         NativeUsbAudioBridge.setLogListener(nativeLogListener)
         NativeUsbAudioBridge.setIsoThreadListener(nativeIsoThreadListener)
+
+        // Crash-proof fsync() USB syscall trace surfacing
+        val traceFile = File(appContext.filesDir, "last_usb_trace.txt")
+        NativeUsbAudioBridge.setTraceFilePath(traceFile.absolutePath)
+        if (traceFile.isFile) {
+            val prevTrace = runCatching { traceFile.readText().trim() }.getOrDefault("")
+            if (prevTrace.isNotEmpty() && !prevTrace.contains("DONE closeLocked")) {
+                appendLog(2, "PREV-USB", "检测到上次未正常关闭的 USB 系统调用轨迹 (last_usb_trace.txt):")
+                prevTrace.lines().takeLast(20).forEach { line ->
+                    appendLog(2, "PREV-USB", "  $line")
+                }
+            }
+        }
+
+        restoreSavedSelectedApp()
+        refreshInstalledApps()
+
         appendLog(
             1,
             "KT",
-            "BitPerfect Root DAC v${BuildConfig.VERSION_NAME} 已启动"
+            "BitPerfect Root DAC v${BuildConfig.VERSION_NAME} (全平台通用 · 全应用 LSPosed 192kHz + Root 环回) 已启动"
         )
+        appendLog(1, "SOC", "${socProfile.diagnosticSummary()} -> ${socProfile.strategyDescription(isZh = true)}")
+
         if (!receiversRegistered) {
             ContextCompat.registerReceiver(
                 appContext,
@@ -352,54 +471,332 @@ class RootDacManager(context: Context) {
         }
     }
 
+    // -------------------------------------------------------------------------
+    // XRING Guard & Hub Disclaimer Controls
+    // -------------------------------------------------------------------------
+
+    fun acceptXringHubDisclaimer() {
+        _xringHubDisclaimerAccepted.value = true
+        appendLog(2, "XRING-GUARD", "用户已确认玄戒 USB Hub 实验性兼容模式免责声明（稳定性与音质不作保证）")
+    }
+
+    fun unlockXringDirectForTesting() {
+        if (socProfile.vendor != SocVendor.XRING) return
+        xringAdspCircuitBreakerTripped = false
+        xringDirectOverrideUnlocked = true
+        _xringDirectOverrideActive.value = true
+        lastLoggedXringBlockKey = ""
+        appendLog(
+            2,
+            "XRING-GUARD",
+            "用户已通过高风险红色免责确认，临时解锁玄戒直插测试模式（仅本次插拔有效；若触发 ADSP 复位断连将自动熔断重锁）"
+        )
+        if (_connectionState.value is DacConnectionState.BlockedBySoc) {
+            _connectionState.value = DacConnectionState.Disconnected
+        }
+        refreshDevices()
+    }
+
+    // -------------------------------------------------------------------------
+    // Universal Multi-Player Scope & App Picker Management
+    // -------------------------------------------------------------------------
+
+    private fun restoreSavedSelectedApp() {
+        val savedPkg = prefs.getString(KEY_SELECTED_APP_PKG, null)?.trim().orEmpty()
+        if (savedPkg.isNotEmpty()) {
+            val resolved = InstalledAppScanner.resolvePackageToApp(appContext, savedPkg)
+            if (resolved != null) {
+                _selectedApp.value = resolved
+            } else if (_captureScopeMode.value == CaptureScopeMode.SINGLE_APP) {
+                _captureScopeMode.value = CaptureScopeMode.GLOBAL_MEDIA
+                prefs.edit().putString(KEY_CAPTURE_SCOPE, CaptureScopeMode.GLOBAL_MEDIA.code).apply()
+            }
+        }
+    }
+
+    fun refreshInstalledApps() {
+        if (_isScanningApps.value) return
+        scope.launch {
+            _isScanningApps.value = true
+            try {
+                val scanned = InstalledAppScanner.scanLaunchableApps(appContext)
+                _installedApps.value = scanned
+                val curSelPkg = _selectedApp.value?.packageName
+                    ?: prefs.getString(KEY_SELECTED_APP_PKG, null)
+                if (!curSelPkg.isNullOrBlank()) {
+                    scanned.firstOrNull { it.packageName == curSelPkg }?.let { fresh ->
+                        _selectedApp.value = fresh
+                    }
+                }
+            } finally {
+                _isScanningApps.value = false
+            }
+        }
+    }
+
+    fun setCaptureScopeMode(mode: CaptureScopeMode) {
+        if (_captureScopeMode.value == mode) return
+        _captureScopeMode.value = mode
+        prefs.edit().putString(KEY_CAPTURE_SCOPE, mode.code).apply()
+
+        val label = if (mode == CaptureScopeMode.GLOBAL_MEDIA) {
+            "全局自动追踪 (任意音乐/音声/音游)"
+        } else {
+            "指定单个应用锁定 (${_selectedApp.value?.label ?: "待选择应用"})"
+        }
+        appendLog(1, "KT", "捕获范围已切换: $label")
+
+        if (mode == CaptureScopeMode.SINGLE_APP && _selectedApp.value == null) {
+            return
+        }
+
+        if (_bridgeState.value.active) {
+            rebindScopeIfActive()
+        }
+    }
+
+    fun selectTargetApp(app: InstalledAudioApp) {
+        _selectedApp.value = app
+        _captureScopeMode.value = CaptureScopeMode.SINGLE_APP
+        prefs.edit()
+            .putString(KEY_CAPTURE_SCOPE, CaptureScopeMode.SINGLE_APP.code)
+            .putString(KEY_SELECTED_APP_PKG, app.packageName)
+            .apply()
+
+        _trackedPlayer.value = ResolvedUidApp(
+            uid = app.uid,
+            packageName = app.packageName,
+            label = app.label,
+            icon = app.icon
+        )
+        appendLog(1, "KT", "已锁定单应用目标: ${app.label} (${app.packageName}, UID=${app.uid})")
+        specSniffer.applyRootBackgroundKeepAlive(listOf(app.packageName))
+
+        if (_bridgeState.value.active) {
+            rebindScopeIfActive()
+        }
+    }
+
+    private fun rebindScopeIfActive() {
+        scope.launch {
+            val curState = _bridgeState.value
+            if (!curState.active) return@launch
+            val targetUid = resolveEffectiveTargetUid()
+            if (curState.engineMode == RootCaptureEngineMode.LSPOSED_DIRECT) {
+                lspDirectServer.setTargetUidFilter(targetUid)
+                _bridgeState.update {
+                    it.copy(
+                        captureScopeMode = _captureScopeMode.value,
+                        targetUid = targetUid
+                    )
+                }
+            } else {
+                stopRootLoopbackBridgeInternal(updateServiceNotification = false, pauseMedia = false)
+                startBridgeWithActiveSessionInternal()
+            }
+        }
+    }
+
+    fun resolveEffectiveTargetUid(): Int? {
+        return when (_captureScopeMode.value) {
+            CaptureScopeMode.GLOBAL_MEDIA -> null
+            CaptureScopeMode.SINGLE_APP -> _selectedApp.value?.uid?.takeIf { it > 0 }
+        }
+    }
+
+    fun resolvePreferredLaunchTarget(): Pair<String, String>? {
+        if (_captureScopeMode.value == CaptureScopeMode.SINGLE_APP) {
+            _selectedApp.value?.let { return it.packageName to it.label }
+        }
+        _trackedPlayer.value?.let { return it.packageName to it.label }
+        _bridgeState.value.sourceSpec?.let { spec ->
+            val pkg = spec.packageName
+            if (!pkg.isNullOrBlank()) {
+                return pkg to (spec.appLabel ?: pkg)
+            }
+        }
+        val firstAudio = _installedApps.value.firstOrNull { it.isRecommendedAudio }
+        if (firstAudio != null) {
+            return firstAudio.packageName to firstAudio.label
+        }
+        return null
+    }
+
+    private fun isLowLatencyMode(): Boolean = _bufferDurationMs.value <= LOW_LATENCY_THRESHOLD_MS
+
+    private fun pauseExternalMediaPlayback() {
+        runCatching {
+            val now = SystemClock.uptimeMillis()
+            audioManager.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE, 0))
+            audioManager.dispatchMediaKeyEvent(KeyEvent(now, now + 10, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE, 0))
+            appendLog(1, "GUARD", "防外放保护已触发：已发送媒体暂停指令")
+        }
+    }
+
     fun dumpSnifferDiagnosticSnapshot(onReady: ((String) -> Unit)? = null) {
         val t = NativeUsbAudioBridge.getTelemetry()
-        val diagLine = "[DIAG] engine=${_engineMode.value.name}, streaming=${t.streaming}, rate=${t.sampleRate}Hz, fmt=${t.format}, " +
-            "SPSC=${"%.1f".format(t.bufferedMs)}/${t.targetBufferMs}ms (min=${"%.1f".format(t.minBufferedMs)}ms), " +
-            "underruns=${t.underruns}, xferErr=${t.transferErrors}, maxGap=${"%.2f".format(t.maxUsbGapMs)}ms, " +
-            "drift=(+${t.driftInsertedFrames}/-${t.driftDroppedFrames}), peak=${"%.1f".format(t.peakDbfs)}dBFS"
-        appendLog(1, "C++", diagLine)
-        specSniffer.dumpDiagnosticSnapshot(headerLine = diagLine, onReady = onReady)
+        val usbTopo = _discoveredDevices.value.firstOrNull()?.let { d ->
+            "${d.topologyInfo.topology.name} (${d.topologyInfo.detail}) blocked=${d.isBlockedDirectXring} hubWarn=${d.isXringHubWarning}"
+        } ?: "none"
+        val diagHeader = buildString {
+            append("Platform: ${socProfile.diagnosticSummary()}\n")
+            append("UsbTopology: $usbTopo | xringBreaker=$xringAdspCircuitBreakerTripped | xringOverride=$xringDirectOverrideUnlocked\n")
+            append("Scope: ${_captureScopeMode.value.name} (selected=${_selectedApp.value?.packageName ?: "GLOBAL"}, tracked=${_trackedPlayer.value?.packageName ?: "none"})\n")
+            append("Engine: ${_engineMode.value.name} | lspConnected=${lspStatus.value.clientConnected} (${lspStatus.value.connectedPackages}) | submix=${_remoteSubmixProfile.value?.rawSummary ?: "unprobed"}\n")
+            append("Telemetry: streaming=${t.streaming}, rate=${t.sampleRate}Hz, fmt=${t.format}, SPSC=${"%.1f".format(t.bufferedMs)}/${t.targetBufferMs}ms (min=${"%.1f".format(t.minBufferedMs)}ms), underruns=${t.underruns}, xferErr=${t.transferErrors}, maxGap=${"%.2f".format(t.maxUsbGapMs)}ms, drift=(+${t.driftInsertedFrames}/-${t.driftDroppedFrames}), peak=${"%.1f".format(t.peakDbfs)}dBFS")
+        }
+        appendLog(1, "DIAG", diagHeader.replace('\n', ' '))
+        val uid = resolveEffectiveTargetUid() ?: _trackedPlayer.value?.uid
+        specSniffer.dumpDiagnosticSnapshot(headerLine = diagHeader, targetUid = uid, onReady = onReady)
     }
 
     fun setEngineMode(mode: RootCaptureEngineMode) {
         if (_engineMode.value == mode) return
         _engineMode.value = mode
         val modeLabel = when (mode) {
-            RootCaptureEngineMode.LSPOSED_DIRECT -> "LSPosed 源码直截 (真 16/24/32-bit · 192kHz)"
-            RootCaptureEngineMode.ROOT_SUBMIX_LOOPBACK -> "Root 环回备选 (免 LSPosed · 限 48kHz)"
+            RootCaptureEngineMode.LSPOSED_DIRECT -> "LSPosed 源码直截 (全应用真 16/24/32-bit · 192kHz)"
+            RootCaptureEngineMode.ROOT_SUBMIX_LOOPBACK -> "Root 免 LSPosed 环回 (全应用/音游 · 0 外放漏音)"
         }
         appendLog(1, "KT", "已切换捕获引擎 -> $modeLabel")
         if (_bridgeState.value.active) {
             scope.launch {
-                stopRootLoopbackBridgeInternal(updateServiceNotification = false)
-                startRootLoopbackBridge()
+                stopRootLoopbackBridgeInternal(updateServiceNotification = false, pauseMedia = false)
+                startBridgeWithActiveSessionInternal()
             }
         } else {
             _bridgeState.update { it.copy(engineMode = mode) }
         }
     }
 
+    // -------------------------------------------------------------------------
+    // USB Discovery & XRING Direct-USB Protection
+    // -------------------------------------------------------------------------
+
     fun refreshDevices() {
-        val audioDevices = usbManager.deviceList.values
+        val allUsbDevices = usbManager.deviceList.values
+        val audioDevices = allUsbDevices
             .mapNotNull { dev ->
                 val uniqueAudioIfIds = collectUniqueAudioInterfaces(dev)
                 if (uniqueAudioIfIds.isEmpty()) return@mapNotNull null
+                val topo = UsbTopologyDetector.detect(dev, allUsbDevices, socProfile.vendor)
+                val blocked = UsbTopologyDetector.isBlockedForXringDirectUsb(
+                    socVendor = socProfile.vendor,
+                    info = topo,
+                    circuitBreakerTripped = xringAdspCircuitBreakerTripped,
+                    directTestOverrideUnlocked = xringDirectOverrideUnlocked
+                )
+                val hubWarn = UsbTopologyDetector.isXringHubDisclaimerRequired(
+                    socVendor = socProfile.vendor,
+                    info = topo,
+                    circuitBreakerTripped = xringAdspCircuitBreakerTripped
+                )
                 DiscoveredUsbAudioDevice(
                     device = dev,
                     displayName = deviceDisplayName(dev),
                     vidPid = "%04X:%04X".format(dev.vendorId, dev.productId),
                     hasPermission = usbManager.hasPermission(dev),
-                    audioInterfaceCount = uniqueAudioIfIds.size
+                    audioInterfaceCount = uniqueAudioIfIds.size,
+                    topologyInfo = topo,
+                    isBlockedDirectXring = blocked,
+                    isXringHubWarning = hubWarn
                 )
             }
             .sortedBy { it.displayName }
 
         _discoveredDevices.value = audioDevices
         appendLog(1, "KT", "扫描 USB 总线: 发现 ${audioDevices.size} 台 USB Audio DAC")
+
+        if (audioDevices.isEmpty()) {
+            _xringHubDisclaimerActive.value = false
+            _xringHubDisclaimerAccepted.value = false
+            xringDirectOverrideUnlocked = false
+            _xringDirectOverrideActive.value = false
+            lastLoggedXringBlockKey = ""
+            if (xringAdspCircuitBreakerTripped &&
+                (SystemClock.elapsedRealtime() - lastXringClaimStartMs) > 5000L
+            ) {
+                xringAdspCircuitBreakerTripped = false
+            }
+            if (activeSession == null && _connectionState.value is DacConnectionState.BlockedBySoc) {
+                _connectionState.value = DacConnectionState.Disconnected
+            }
+            return
+        }
+
+        if (socProfile.vendor == SocVendor.XRING) {
+            val hasKernelProvenHub = audioDevices.any {
+                it.topologyInfo.isKernelProven && it.topologyInfo.topology == UsbConnectionTopology.VIA_USB_HUB
+            }
+            if (hasKernelProvenHub && xringAdspCircuitBreakerTripped) {
+                xringAdspCircuitBreakerTripped = false
+                refreshDevices()
+                return
+            }
+
+            _xringHubDisclaimerActive.value = audioDevices.any { it.isXringHubWarning }
+            _xringDirectOverrideActive.value = xringDirectOverrideUnlocked &&
+                audioDevices.any { it.topologyInfo.topology != UsbConnectionTopology.VIA_USB_HUB }
+
+            if (audioDevices.all { it.isBlockedDirectXring }) {
+                val first = audioDevices.first()
+                _xringDirectOverrideActive.value = false
+                _connectionState.value = DacConnectionState.BlockedBySoc(
+                    displayName = first.displayName,
+                    vidPid = first.vidPid,
+                    topologyDetail = first.topologyInfo.detail,
+                    circuitBreakerTripped = xringAdspCircuitBreakerTripped
+                )
+                val blockKey = "${first.device.deviceName}:${first.topologyInfo.detail}:$xringAdspCircuitBreakerTripped"
+                if (blockKey != lastLoggedXringBlockKey) {
+                    lastLoggedXringBlockKey = blockKey
+                    appendLog(
+                        3,
+                        "XRING-GUARD",
+                        "已默认锁定玄戒直插 USB 独占: ${first.displayName} (${first.topologyInfo.detail})。" +
+                            "如需在新机型（玄戒 O1 手机 / 未来 O3）自测，可点击界面红色高风险按钮确认后临时解锁。"
+                    )
+                }
+                return
+            }
+        } else {
+            _xringHubDisclaimerActive.value = false
+            _xringDirectOverrideActive.value = false
+        }
+    }
+
+    private fun enforceXringDirectUsbBlock(device: UsbDevice): Boolean {
+        if (socProfile.vendor != SocVendor.XRING) return false
+        val allUsb = usbManager.deviceList.values
+        val topo = UsbTopologyDetector.detect(device, allUsb, socProfile.vendor)
+        if (!UsbTopologyDetector.isBlockedForXringDirectUsb(
+                socVendor = socProfile.vendor,
+                info = topo,
+                circuitBreakerTripped = xringAdspCircuitBreakerTripped,
+                directTestOverrideUnlocked = xringDirectOverrideUnlocked
+            )
+        ) {
+            return false
+        }
+        val name = deviceDisplayName(device)
+        val vidPid = "%04X:%04X".format(device.vendorId, device.productId)
+        _xringHubDisclaimerActive.value = false
+        _xringDirectOverrideActive.value = false
+        _connectionState.value = DacConnectionState.BlockedBySoc(
+            displayName = name,
+            vidPid = vidPid,
+            topologyDetail = topo.detail,
+            circuitBreakerTripped = xringAdspCircuitBreakerTripped
+        )
+        appendLog(
+            3,
+            "XRING-GUARD",
+            "已拦截玄戒直插 USB 接管请求: $name (${topo.detail}) —— 请先通过红色高风险免责解锁，或改用外接 USB Hub"
+        )
+        return true
     }
 
     fun requestConnect(device: UsbDevice) {
+        if (enforceXringDirectUsbBlock(device)) return
         if (usbManager.hasPermission(device)) {
             appendLog(1, "KT", "已有 USB 权限: ${deviceDisplayName(device)}")
             connectWithPermission(device)
@@ -418,14 +815,19 @@ class RootDacManager(context: Context) {
     }
 
     // -------------------------------------------------------------------------
-    // Dual-Engine Bridge Lifecycle: LSPosed 192kHz Direct & Root Loopback
+    // Dual-Engine Bridge Lifecycle: Universal LSPosed 192kHz Direct & Root Loopback
     // -------------------------------------------------------------------------
 
     fun startRootLoopbackBridge() {
         if (activeSession == null) {
-            val firstDev = _discoveredDevices.value.firstOrNull()
+            val firstDev = _discoveredDevices.value.firstOrNull { !it.isBlockedDirectXring }
             if (firstDev == null) {
-                appendLog(2, "KT", "未检测到外接 USB DAC，请插入小尾巴后再启动直通")
+                val blockedDev = _discoveredDevices.value.firstOrNull { it.isBlockedDirectXring }
+                if (blockedDev != null) {
+                    enforceXringDirectUsbBlock(blockedDev.device)
+                } else {
+                    appendLog(2, "KT", "未检测到外接 USB DAC，请插入小尾巴后再启动直通")
+                }
                 return
             }
             if (usbManager.hasPermission(firstDev.device)) {
@@ -450,24 +852,32 @@ class RootDacManager(context: Context) {
             rootLoopbackPipeline.stopCapture()
             specSniffer.stop()
 
-            val uid = specSniffer.resolveAppleMusicUid()
-            if (uid <= 0) {
-                val msg = "未检测到 Apple Music，请先安装"
-                appendLog(3, "KT", msg)
+            val scopeMode = _captureScopeMode.value
+            val targetUid = resolveEffectiveTargetUid()
+            if (scopeMode == CaptureScopeMode.SINGLE_APP && targetUid == null) {
+                val msg = "请先选择要锁定的单个应用"
+                appendLog(2, "KT", msg)
                 _bridgeState.value = RootLoopbackBridgeState(
                     active = false,
                     engineMode = _engineMode.value,
+                    captureScopeMode = scopeMode,
                     statusMessage = msg
                 )
                 return@withLock
             }
 
-            specSniffer.applyRootBackgroundKeepAlive()
+            // Apply Root Doze/AppOps keep-alive for self + selected/active apps
+            val initialWhitelist = buildList {
+                _selectedApp.value?.packageName?.let { add(it) }
+                _trackedPlayer.value?.packageName?.let { add(it) }
+            }
+            specSniffer.applyRootBackgroundKeepAlive(initialWhitelist)
 
             val mode = _engineMode.value
             if (mode == RootCaptureEngineMode.LSPOSED_DIRECT) {
                 NativeUsbAudioBridge.setDirectBurstMode(true)
                 val srvRes = lspDirectServer.start(
+                    targetUid = targetUid,
                     onPrepareHardwareForFormat = { evt ->
                         reconfigureLspDirectForEvent(evt)
                     },
@@ -481,44 +891,93 @@ class RootDacManager(context: Context) {
                     _bridgeState.value = RootLoopbackBridgeState(
                         active = false,
                         engineMode = mode,
+                        captureScopeMode = scopeMode,
+                        targetUid = targetUid,
                         statusMessage = err
                     )
                     return@withLock
                 }
 
+                val targetDesc = if (scopeMode == CaptureScopeMode.SINGLE_APP) {
+                    _selectedApp.value?.label ?: "指定应用"
+                } else {
+                    "任意已勾选的音乐 / 音声应用"
+                }
                 _bridgeState.value = RootLoopbackBridgeState(
                     active = true,
                     engineMode = mode,
-                    appleMusicUid = uid,
-                    statusMessage = "源码直通已就绪 · 打开 Apple Music 播放即可"
+                    captureScopeMode = scopeMode,
+                    targetUid = targetUid,
+                    statusMessage = "LSPosed 源码直截就绪 · 打开 $targetDesc 播放即可"
                 )
                 val waitText = if (AppLanguageManager.isChinese(appContext)) {
-                    "LSPosed 原生源码直通 · 等待播放"
+                    "LSPosed 全应用源码直通 · 等待播放"
                 } else {
-                    "LSPosed Bit-Perfect Direct · Waiting for playback"
+                    "LSPosed Universal Direct · Waiting for playback"
                 }
                 RootDacService.updateStatus(appContext, waitText)
             } else {
                 NativeUsbAudioBridge.setDirectBurstMode(false)
-                if (remoteSubmixProfile == null) {
-                    remoteSubmixProfile = specSniffer.probeRemoteSubmixProfile()
+                val submix = _remoteSubmixProfile.value ?: specSniffer.probeRemoteSubmixProfile().also {
+                    _remoteSubmixProfile.value = it
                 }
 
                 _bridgeState.value = RootLoopbackBridgeState(
                     active = true,
                     engineMode = mode,
-                    appleMusicUid = uid,
-                    statusMessage = "Root 环回备选监听中 (限 48kHz)"
+                    captureScopeMode = scopeMode,
+                    targetUid = targetUid,
+                    statusMessage = "Root 免 LSP 环回已激活 · 正在初始化..."
                 )
-                val waitLoop = if (AppLanguageManager.isChinese(appContext)) {
-                    "Root 环回备选 · 等待播放"
-                } else {
-                    "Root Loopback · Waiting for playback"
-                }
-                RootDacService.updateStatus(appContext, waitLoop)
-                specSniffer.start { detectedSpec ->
+
+                // Immediately arm Root Loopback at 48 kHz so rhythm games & music play from millisecond 0
+                // without waiting for dumpsys polling; specSniffer dynamically shifts to 44.1 kHz / Hi-Res!
+                val initialRate = if (48000 in submix.supportedRates) 48000 else submix.maxRate
+                val initialSpec = DetectedAudioSpec(
+                    sampleRate = initialRate,
+                    bitDepth = 24,
+                    rawFormatName = "RootLoopback($initialRate Hz)",
+                    detectionSource = "Root AudioPolicy",
+                    uid = targetUid ?: -1,
+                    packageName = if (scopeMode == CaptureScopeMode.SINGLE_APP) _selectedApp.value?.packageName else null,
+                    appLabel = if (scopeMode == CaptureScopeMode.SINGLE_APP) _selectedApp.value?.label else null
+                )
+                reconfigureRootSubmixLocked(initialSpec)
+
+                specSniffer.start(targetUid = targetUid) { detectedSpec ->
                     scope.launch {
-                        reconfigureRootSubmixForSpec(detectedSpec)
+                        reconfigureMutex.withLock {
+                            if (!_bridgeState.value.active ||
+                                _bridgeState.value.engineMode != RootCaptureEngineMode.ROOT_SUBMIX_LOOPBACK
+                            ) {
+                                return@withLock
+                            }
+                            if (detectedSpec.uid > 0) {
+                                _trackedPlayer.value = InstalledAppScanner.resolveUidToApp(appContext, detectedSpec.uid)
+                            }
+                            val curSubmix = _remoteSubmixProfile.value ?: specSniffer.probeRemoteSubmixProfile().also {
+                                _remoteSubmixProfile.value = it
+                            }
+                            val (nextCaptureRate, _) = curSubmix.resolveCaptureSampleRate(detectedSpec.sampleRate)
+                            val curCap = _bridgeState.value.captureConfig
+                            if (curCap != null &&
+                                rootLoopbackPipeline.isRunning &&
+                                curCap.sampleRate == nextCaptureRate &&
+                                curCap.lowLatencyMode == isLowLatencyMode() &&
+                                curCap.targetUid == resolveEffectiveTargetUid()
+                            ) {
+                                // Same effective rate -> update metadata seamlessly without restarting daemon!
+                                val updated = _bridgeState.value.copy(
+                                    sourceSpec = detectedSpec,
+                                    submixRateCapped = (detectedSpec.sampleRate != nextCaptureRate),
+                                    isBitPerfectRateMatch = (detectedSpec.sampleRate == nextCaptureRate)
+                                )
+                                _bridgeState.value = updated
+                                updated.formatPathSummary()?.let { RootDacService.updateStatus(appContext, it) }
+                            } else {
+                                reconfigureRootSubmixLocked(detectedSpec)
+                            }
+                        }
                     }
                 }
             }
@@ -533,6 +992,22 @@ class RootDacManager(context: Context) {
                 return@withLock false
             }
 
+            // Resolve app icon & friendly label for the active LSPosed client
+            val resolvedApp = when {
+                evt.uid > 0 -> InstalledAppScanner.resolveUidToApp(appContext, evt.uid)
+                evt.packageName.isNotBlank() -> InstalledAppScanner.resolvePackageToApp(appContext, evt.packageName)?.let {
+                    ResolvedUidApp(it.uid, it.packageName, it.label, it.icon)
+                }
+                else -> null
+            }
+            if (resolvedApp != null) {
+                _trackedPlayer.value = resolvedApp
+            }
+            if (evt.packageName.isNotBlank()) {
+                specSniffer.applyRootBackgroundKeepAlive(listOf(evt.packageName))
+            }
+
+            val appName = resolvedApp?.label ?: evt.packageName.ifBlank { "LSPosed App" }
             val (dacTargetRate, dacExactMatch) = session.profile.resolveDacSampleRate(evt.sampleRate)
             val userPrefBits = _preferredBridgeBitDepth.value
             val desiredBits = if (userPrefBits == 0) {
@@ -544,7 +1019,7 @@ class RootDacManager(context: Context) {
             appendLog(
                 1,
                 "LSP",
-                "=== 硬件锁频: Apple Music ${evt.sourceBitDepth}-bit / ${evt.sampleRate} Hz (${evt.encodingName}) -> DAC ${dacTargetRate} Hz (${desiredBits}-bit) ==="
+                "=== 硬件锁频: [$appName] ${evt.sourceBitDepth}-bit / ${evt.sampleRate} Hz (${evt.encodingName}) -> DAC ${dacTargetRate} Hz (${desiredBits}-bit) ==="
             )
 
             NativeUsbAudioBridge.setDirectBurstMode(true)
@@ -567,12 +1042,17 @@ class RootDacManager(context: Context) {
                 bitDepth = evt.sourceBitDepth,
                 rawFormatName = evt.encodingName,
                 detectionSource = "LSPosed AudioTrack",
-                piid = evt.trackId.toLong()
+                piid = evt.trackId.toLong(),
+                uid = evt.uid,
+                packageName = evt.packageName,
+                appLabel = appName
             )
 
             val updated = _bridgeState.value.copy(
                 active = true,
                 engineMode = RootCaptureEngineMode.LSPOSED_DIRECT,
+                captureScopeMode = _captureScopeMode.value,
+                targetUid = resolveEffectiveTargetUid(),
                 sourceSpec = srcSpec,
                 sourceEncodingTag = evt.encodingName,
                 dacHardware = hwCfg,
@@ -580,7 +1060,7 @@ class RootDacManager(context: Context) {
                 isBitPerfectRateMatch = dacExactMatch,
                 submixRateCapped = false,
                 reconfigureCount = _bridgeState.value.reconfigureCount + 1,
-                statusMessage = "直通输出中 · ${evt.sourceBitDepth}-bit / ${"%.1f".format(evt.sampleRate / 1000.0)} kHz"
+                statusMessage = "源码直通中 · $appName · ${evt.sourceBitDepth}-bit / ${"%.1f".format(evt.sampleRate / 1000.0)} kHz"
             )
             _bridgeState.value = updated
 
@@ -592,106 +1072,120 @@ class RootDacManager(context: Context) {
         }
     }
 
-    private suspend fun reconfigureRootSubmixForSpec(sourceSpec: DetectedAudioSpec) {
-        reconfigureMutex.withLock {
-            val session = activeSession ?: return
-            val state = _bridgeState.value
-            val uid = state.appleMusicUid
-            if (!state.active || state.engineMode != RootCaptureEngineMode.ROOT_SUBMIX_LOOPBACK || uid <= 0) return
+    private suspend fun reconfigureRootSubmixLocked(sourceSpec: DetectedAudioSpec) {
+        val session = activeSession ?: return
+        val state = _bridgeState.value
+        if (!state.active || state.engineMode != RootCaptureEngineMode.ROOT_SUBMIX_LOOPBACK) return
 
-            val submixProfile = remoteSubmixProfile ?: specSniffer.probeRemoteSubmixProfile().also {
-                remoteSubmixProfile = it
-            }
-            val (captureRate, submixNativeMatch) = submixProfile.resolveCaptureSampleRate(sourceSpec.sampleRate)
-            val submixRateCapped = !submixNativeMatch
-            val (dacTargetRate, dacExactMatch) = session.profile.resolveDacSampleRate(captureRate)
-            val exactRateMatch = submixNativeMatch && dacExactMatch
-
-            NativeUsbAudioBridge.stopStream()
-            rootLoopbackPipeline.stopCapture()
-            NativeUsbAudioBridge.setDirectBurstMode(false)
-
-            val prefBits = _preferredBridgeBitDepth.value
-            val targetBits = if (prefBits == 0) 24 else prefBits
-            val prepRes = NativeUsbAudioBridge.prepareCaptureStream(
-                sampleRate = dacTargetRate,
-                preferredBitDepth = targetBits
-            )
-            val hwCfg = prepRes.getOrElse { err ->
-                val msg = "DAC 硬件时钟切换失败: ${err.message}"
-                appendLog(3, "KT", msg)
-                _bridgeState.update { it.copy(statusMessage = msg) }
-                return
-            }
-
-            lastAppliedVolumeDb = Double.NaN
-            applyHardwareVolumeDb(_volumeDb.value)
-
-            val capRes = rootLoopbackPipeline.startCapture(
-                targetUid = uid,
-                sampleRate = hwCfg.dacSampleRate,
-                onCaptureThreadStarted = { capTid ->
-                    appendLog(1, "KT", "RootLoopback 捕获线程已启动 (tid=$capTid)")
-                },
-                onFatalError = { errMsg ->
-                    scope.launch {
-                        appendLog(3, "KT", "Root 环回中止: $errMsg")
-                        stopRootLoopbackBridge()
-                    }
-                }
-            )
-            val capCfg = capRes.getOrElse { err ->
-                val msg = "Root 环回启动失败: ${err.message}"
-                appendLog(3, "KT", msg)
-                NativeUsbAudioBridge.stopStream()
-                _bridgeState.update { it.copy(statusMessage = msg) }
-                return
-            }
-
-            val updated = _bridgeState.value.copy(
-                active = true,
-                engineMode = RootCaptureEngineMode.ROOT_SUBMIX_LOOPBACK,
-                sourceSpec = sourceSpec,
-                sourceEncodingTag = capCfg.encodingName,
-                dacHardware = hwCfg,
-                captureConfig = capCfg,
-                isBitPerfectRateMatch = exactRateMatch,
-                submixRateCapped = submixRateCapped,
-                reconfigureCount = _bridgeState.value.reconfigureCount + 1,
-                statusMessage = "Root 环回运行中 · ${capCfg.sampleRate} Hz"
-            )
-            _bridgeState.value = updated
-
-            val summary = updated.formatPathSummary() ?: "Apple Music Root 环回中"
-            RootDacService.updateStatus(appContext, summary)
-            _telemetry.value = NativeUsbAudioBridge.getTelemetry()
+        val targetUid = resolveEffectiveTargetUid()
+        val lowLatency = isLowLatencyMode()
+        val submixProfile = _remoteSubmixProfile.value ?: specSniffer.probeRemoteSubmixProfile().also {
+            _remoteSubmixProfile.value = it
         }
+        val (captureRate, submixNativeMatch) = submixProfile.resolveCaptureSampleRate(sourceSpec.sampleRate)
+        val submixRateCapped = !submixNativeMatch
+        val (dacTargetRate, dacExactMatch) = session.profile.resolveDacSampleRate(captureRate)
+        val exactRateMatch = submixNativeMatch && dacExactMatch
+
+        NativeUsbAudioBridge.stopStream()
+        rootLoopbackPipeline.stopCapture()
+        NativeUsbAudioBridge.setDirectBurstMode(false)
+
+        val prefBits = _preferredBridgeBitDepth.value
+        val targetBits = if (prefBits == 0) 24 else prefBits
+        val prepRes = NativeUsbAudioBridge.prepareCaptureStream(
+            sampleRate = dacTargetRate,
+            preferredBitDepth = targetBits
+        )
+        val hwCfg = prepRes.getOrElse { err ->
+            val msg = "DAC 硬件时钟切换失败: ${err.message}"
+            appendLog(3, "KT", msg)
+            _bridgeState.update { it.copy(statusMessage = msg) }
+            return
+        }
+
+        lastAppliedVolumeDb = Double.NaN
+        applyHardwareVolumeDb(_volumeDb.value)
+
+        val capRes = rootLoopbackPipeline.startCapture(
+            targetUid = targetUid,
+            sampleRate = hwCfg.dacSampleRate,
+            lowLatencyMode = lowLatency,
+            onCaptureThreadStarted = { capTid ->
+                appendLog(1, "KT", "RootLoopback 捕获线程已启动 (tid=$capTid, lowLatency=$lowLatency)")
+            },
+            onFatalError = { errMsg ->
+                scope.launch {
+                    appendLog(3, "KT", "Root 环回中止: $errMsg")
+                    stopRootLoopbackBridge()
+                }
+            }
+        )
+        val capCfg = capRes.getOrElse { err ->
+            val msg = "Root 环回启动失败: ${err.message}"
+            appendLog(3, "KT", msg)
+            NativeUsbAudioBridge.stopStream()
+            _bridgeState.update { it.copy(statusMessage = msg) }
+            return
+        }
+
+        val updated = _bridgeState.value.copy(
+            active = true,
+            engineMode = RootCaptureEngineMode.ROOT_SUBMIX_LOOPBACK,
+            captureScopeMode = _captureScopeMode.value,
+            targetUid = targetUid,
+            sourceSpec = sourceSpec,
+            sourceEncodingTag = capCfg.encodingName,
+            dacHardware = hwCfg,
+            captureConfig = capCfg,
+            isBitPerfectRateMatch = exactRateMatch,
+            submixRateCapped = submixRateCapped,
+            reconfigureCount = _bridgeState.value.reconfigureCount + 1,
+            statusMessage = "Root 环回运行中 · ${capCfg.sampleRate / 1000.0} kHz" +
+                if (lowLatency) " · 音游低延迟" else ""
+        )
+        _bridgeState.value = updated
+
+        val summary = updated.formatPathSummary() ?: "Root 独占环回运行中"
+        RootDacService.updateStatus(appContext, summary)
+        _telemetry.value = NativeUsbAudioBridge.getTelemetry()
     }
 
     fun stopRootLoopbackBridge() {
         scope.launch {
-            stopRootLoopbackBridgeInternal(updateServiceNotification = true)
+            stopRootLoopbackBridgeInternal(updateServiceNotification = true, pauseMedia = true)
         }
     }
 
-    private suspend fun stopRootLoopbackBridgeInternal(updateServiceNotification: Boolean) {
+    private suspend fun stopRootLoopbackBridgeInternal(
+        updateServiceNotification: Boolean,
+        pauseMedia: Boolean = true
+    ) {
         reconfigureMutex.withLock {
             val wasActive = _bridgeState.value.active ||
                 lspDirectServer.isRunning ||
                 rootLoopbackPipeline.isRunning
 
-            lspDirectServer.stop()
-            specSniffer.stop()
-            rootLoopbackPipeline.stopCapture()
+            if (wasActive && pauseMedia) {
+                pauseExternalMediaPlayback()
+            }
 
             if (wasActive) {
                 NativeUsbAudioBridge.stopStream()
                 specSniffer.clearIsoSchedStatus()
             }
 
+            lspDirectServer.stop()
+            specSniffer.stop()
+            rootLoopbackPipeline.stopCapture()
+
+            if (_captureScopeMode.value == CaptureScopeMode.GLOBAL_MEDIA) {
+                _trackedPlayer.value = null
+            }
             _bridgeState.value = RootLoopbackBridgeState(
                 active = false,
                 engineMode = _engineMode.value,
+                captureScopeMode = _captureScopeMode.value,
                 statusMessage = "待机"
             )
             _telemetry.value = NativeUsbAudioBridge.getTelemetry()
@@ -706,7 +1200,7 @@ class RootDacManager(context: Context) {
                 }
             }
             if (wasActive) {
-                appendLog(1, "KT", "已停止直通音频流，DAC 归位 Alt#0 待机态")
+                appendLog(1, "KT", "已停止直通音频流，DAC 归位 Alt#0 待机态（已启用防外放保护）")
             }
         }
     }
@@ -736,7 +1230,7 @@ class RootDacManager(context: Context) {
                 return@launch
             }
             if (_bridgeState.value.active) {
-                stopRootLoopbackBridgeInternal(updateServiceNotification = true)
+                stopRootLoopbackBridgeInternal(updateServiceNotification = true, pauseMedia = true)
             }
             applyHardwareVolumeDb(_volumeDb.value)
             appendLog(1, "KT", "启动 440Hz 测试音 @ $sampleRate Hz / $bitDepth-bit...")
@@ -754,7 +1248,7 @@ class RootDacManager(context: Context) {
     fun stopAudioStream() {
         scope.launch {
             if (_bridgeState.value.active) {
-                stopRootLoopbackBridgeInternal(updateServiceNotification = true)
+                stopRootLoopbackBridgeInternal(updateServiceNotification = true, pauseMedia = true)
                 return@launch
             }
             NativeUsbAudioBridge.stopStream()
@@ -823,7 +1317,9 @@ class RootDacManager(context: Context) {
                 } else {
                     val curSpec = state.sourceSpec
                     if (curSpec != null) {
-                        reconfigureRootSubmixForSpec(curSpec)
+                        reconfigureMutex.withLock {
+                            reconfigureRootSubmixLocked(curSpec)
+                        }
                     }
                 }
             }
@@ -831,27 +1327,59 @@ class RootDacManager(context: Context) {
     }
 
     fun setBufferDurationMs(ms: Int) {
-        val clamped = ms.coerceIn(100, 600)
+        val clamped = ms.coerceIn(60, 600)
+        val prevLowLat = _bufferDurationMs.value <= LOW_LATENCY_THRESHOLD_MS
+        val nextLowLat = clamped <= LOW_LATENCY_THRESHOLD_MS
         _bufferDurationMs.value = clamped
         scope.launch {
             NativeUsbAudioBridge.setBufferDurationMs(clamped)
             _telemetry.value = NativeUsbAudioBridge.getTelemetry()
+
+            val state = _bridgeState.value
+            if (state.active && prevLowLat != nextLowLat) {
+                appendLog(
+                    1,
+                    "KT",
+                    if (nextLowLat) "已切换至 60ms 音游低延迟模式，正在重配置管线..."
+                    else "已切回 ${clamped}ms Hi-Fi 抗抖动模式，正在重配置管线..."
+                )
+                if (state.engineMode == RootCaptureEngineMode.LSPOSED_DIRECT) {
+                    val activeEvt = lspDirectServer.status.value.activeFormat
+                    if (activeEvt != null) {
+                        lspDirectServer.resetConfiguredFormat()
+                        reconfigureLspDirectForEvent(activeEvt)
+                    }
+                } else {
+                    val curSpec = state.sourceSpec
+                    if (curSpec != null) {
+                        reconfigureMutex.withLock {
+                            reconfigureRootSubmixLocked(curSpec)
+                        }
+                    }
+                }
+            }
         }
     }
 
     // -------------------------------------------------------------------------
-    // Exclusive USB DAC Connection Lifecycle (Two-Stage IF#2 -> IF#0)
+    // Exclusive USB DAC Connection Lifecycle (SoC-Aware Safe Takeover)
     // -------------------------------------------------------------------------
 
     private fun connectWithPermission(
         device: UsbDevice,
         autoStartBridgeAfterConnect: Boolean = false
     ) {
+        if (enforceXringDirectUsbBlock(device)) return
         scope.launch {
             disconnectInternal("切换/重新接管 USB DAC")
 
             val name = deviceDisplayName(device)
+            val vidPid = "%04X:%04X".format(device.vendorId, device.productId)
             _connectionState.value = DacConnectionState.Connecting(name)
+
+            if (socProfile.vendor == SocVendor.XRING) {
+                lastXringClaimStartMs = SystemClock.elapsedRealtime()
+            }
 
             val connection = usbManager.openDevice(device)
             if (connection == null) {
@@ -862,7 +1390,12 @@ class RootDacManager(context: Context) {
             }
 
             val fd = connection.fileDescriptor
-            appendLog(1, "KT", "正在接管 $name (fd=$fd)...")
+            val claimModeLog = if (socProfile.useQualcommPalPreWarm) {
+                "高通两阶段接管 (IF#2 -> IF#0，跳过 IF#1)"
+            } else {
+                "通用 Offload 安全接管 (先剥离 IF#0 -> 50ms -> 认领 IF#0/IF#2，零预发 ISO、零 clear_halt)"
+            }
+            appendLog(1, "KT", "正在接管 $name (fd=$fd)，执行 C++ $claimModeLog...")
 
             val desiredVolDb = _volumeDb.value
             val result = NativeUsbAudioBridge.openAndInspect(
@@ -870,7 +1403,8 @@ class RootDacManager(context: Context) {
                 vendorId = device.vendorId,
                 productId = device.productId,
                 fallbackName = name,
-                initialVolumeDb = desiredVolDb
+                initialVolumeDb = desiredVolDb,
+                isQualcommPlatform = socProfile.useQualcommPalPreWarm
             )
 
             when (result) {
@@ -904,9 +1438,26 @@ class RootDacManager(context: Context) {
                 }
                 is InspectResult.Failure -> {
                     appendLog(3, "KT", "Native openAndInspect 失败: ${result.error}")
-                    NativeUsbAudioBridge.close(restoreUnityVolume = false, resetUsbPort = false)
+                    NativeUsbAudioBridge.close(restoreUnityVolume = false)
                     runCatching { connection.close() }
-                    _connectionState.value = DacConnectionState.Error(result.error)
+                    val errLower = result.error.lowercase()
+                    if (socProfile.vendor == SocVendor.XRING &&
+                        (errLower.contains("no_device") || errLower.contains("-4") || errLower.contains("io") || errLower.contains("detach"))
+                    ) {
+                        xringAdspCircuitBreakerTripped = true
+                        xringDirectOverrideUnlocked = false
+                        _xringDirectOverrideActive.value = false
+                        _xringHubDisclaimerActive.value = false
+                        appendLog(3, "XRING-GUARD", "玄戒 USB 接管触发总线复位 (${result.error}) -> 已自动触发防死机熔断重新上锁！")
+                        _connectionState.value = DacConnectionState.BlockedBySoc(
+                            displayName = name,
+                            vidPid = vidPid,
+                            topologyDetail = "adsp_reset_detected (${result.error})",
+                            circuitBreakerTripped = true
+                        )
+                    } else {
+                        _connectionState.value = DacConnectionState.Error(result.error)
+                    }
                 }
             }
         }
@@ -950,16 +1501,15 @@ class RootDacManager(context: Context) {
     }
 
     private suspend fun disconnectInternal(reason: String) {
-        stopRootLoopbackBridgeInternal(updateServiceNotification = false)
+        stopRootLoopbackBridgeInternal(updateServiceNotification = false, pauseMedia = true)
         telemetryJob?.cancel()
         telemetryJob = null
 
         val session = activeSession ?: return
         activeSession = null
-        appendLog(1, "KT", "正在释放 USB DAC ($reason)...")
+        appendLog(1, "KT", "正在安全释放 USB DAC ($reason): 30ms 总线静默 -> Alt#0 -> 0.00 dB -> 渐进归还系统驱动...")
 
-        NativeUsbAudioBridge.close(restoreUnityVolume = true, resetUsbPort = false)
-
+        NativeUsbAudioBridge.close(restoreUnityVolume = true)
         runCatching { session.connection.close() }
         RootDacService.stop(appContext)
         appendLog(1, "KT", "✓ USB DAC 已归位 Alt#0 + 恢复 0.00 dB 并交还系统驱动")

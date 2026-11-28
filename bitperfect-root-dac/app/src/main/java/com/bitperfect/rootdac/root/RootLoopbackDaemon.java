@@ -152,12 +152,13 @@ public final class RootLoopbackDaemon {
         dst[offset + 3] = (byte) ((value >>> 24) & 0xFF);
     }
 
-    private static Object buildAudioMixingRule(int targetUid) throws Exception {
+    private static Object buildAudioMixingRule(int targetUid, int excludeUid) throws Exception {
         Class<?> ruleClass = Class.forName("android.media.audiopolicy.AudioMixingRule");
         Class<?> builderClass = Class.forName("android.media.audiopolicy.AudioMixingRule$Builder");
 
         int ruleMatchUsage = getStaticIntField(ruleClass, "RULE_MATCH_ATTRIBUTE_USAGE", 0x1);
         int ruleMatchUid = getStaticIntField(ruleClass, "RULE_MATCH_UID", 0x4);
+        int ruleExcludeUid = getStaticIntField(ruleClass, "RULE_EXCLUDE_UID", 0x8004);
 
         Object builder = builderClass.getDeclaredConstructor().newInstance();
 
@@ -165,20 +166,27 @@ public final class RootLoopbackDaemon {
         AudioAttributes mediaAttr = new AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_MEDIA)
                 .build();
+        AudioAttributes gameAttr = new AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_GAME)
+                .build();
         AudioAttributes unknownAttr = new AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_UNKNOWN)
                 .build();
         addRule.invoke(builder, mediaAttr, ruleMatchUsage);
+        addRule.invoke(builder, gameAttr, ruleMatchUsage);
         addRule.invoke(builder, unknownAttr, ruleMatchUsage);
 
         Method addMixRule = builderClass.getMethod("addMixRule", int.class, Object.class);
-        addMixRule.invoke(builder, ruleMatchUid, Integer.valueOf(targetUid));
+        if (targetUid > 0) {
+            addMixRule.invoke(builder, ruleMatchUid, Integer.valueOf(targetUid));
+        } else if (excludeUid > 0) {
+            // Global Media + Game mode: capture all third-party apps while excluding BitPerfect Root DAC itself
+            addMixRule.invoke(builder, ruleExcludeUid, Integer.valueOf(excludeUid));
+        }
 
         // IMPORTANT: Do NOT call allowPrivilegedPlaybackCapture(true)!
         // AOSP AudioMix.Builder enforces a hard 16000 Hz mono cap whenever
         // allowPrivilegedMediaPlaybackCapture is true (for accessibility live captioning).
-        // Apple Music already permits media capture, so leaving it false enables full
-        // stereo Hi-Res 44.1k / 48k / 96k / 192kHz ENCODING_PCM_FLOAT loopback!
         Method build = builderClass.getMethod("build");
         return build.invoke(builder);
     }
@@ -258,6 +266,7 @@ public final class RootLoopbackDaemon {
             Object audioMix,
             int sampleRate,
             FormatCandidate fmt,
+            boolean lowLatencyMode,
             int[] outBufBytes
     ) {
         try {
@@ -290,8 +299,14 @@ public final class RootLoopbackDaemon {
             if (minBuf <= 0) {
                 minBuf = (sampleRate / 20) * frameBytes;
             }
-            int target200ms = ((sampleRate * frameBytes) / 5 / frameBytes) * frameBytes;
-            int bufBytes = Math.max(minBuf * 4, target200ms);
+            int bufBytes;
+            if (lowLatencyMode) {
+                int target40ms = ((sampleRate * frameBytes) / 25 / frameBytes) * frameBytes;
+                bufBytes = Math.max(minBuf * 2, target40ms);
+            } else {
+                int target200ms = ((sampleRate * frameBytes) / 5 / frameBytes) * frameBytes;
+                bufBytes = Math.max(minBuf * 4, target200ms);
+            }
 
             AudioRecord.Builder rb = new AudioRecord.Builder()
                     .setAudioFormat(inFormat)
@@ -304,7 +319,8 @@ public final class RootLoopbackDaemon {
             if (rec.getState() == AudioRecord.STATE_INITIALIZED) {
                 outBufBytes[0] = bufBytes;
                 logErr("AudioRecord initialized via Builder (pkg=" + ctx.getOpPackageName()
-                        + ", reg=" + reg + ", fixedVolume=true, buf=" + bufBytes + "B)");
+                        + ", reg=" + reg + ", fixedVolume=true, lowLatency=" + lowLatencyMode
+                        + ", buf=" + bufBytes + "B)");
                 return rec;
             }
             rec.release();
@@ -379,16 +395,20 @@ public final class RootLoopbackDaemon {
         System.setOut(System.err);
 
         if (args == null || args.length < 2) {
-            logErr("Usage: RootLoopbackDaemon <targetUid> <sampleRate>");
+            logErr("Usage: RootLoopbackDaemon <targetUid|-1> <sampleRate> [excludeUid] [lowLatency:0|1]");
             System.exit(2);
             return;
         }
 
         final int targetUid;
         final int requestedRate;
+        final int excludeUid;
+        final boolean lowLatencyMode;
         try {
             targetUid = Integer.parseInt(args[0]);
             requestedRate = Integer.parseInt(args[1]);
+            excludeUid = (args.length >= 3) ? Integer.parseInt(args[2]) : -1;
+            lowLatencyMode = (args.length >= 4) && ("1".equals(args[3]) || "true".equalsIgnoreCase(args[3]));
         } catch (NumberFormatException e) {
             logErr("Invalid args: " + e.getMessage());
             System.exit(2);
@@ -397,7 +417,8 @@ public final class RootLoopbackDaemon {
 
         tryExemptHiddenApis();
         logErr("RootLoopbackDaemon starting (uid=" + Process.myUid() + ", pid=" + Process.myPid()
-                + ", targetUid=" + targetUid + ", requestedRate=" + requestedRate + "Hz)");
+                + ", scope=" + (targetUid > 0 ? ("SINGLE:" + targetUid) : ("GLOBAL(excl=" + excludeUid + ")"))
+                + ", requestedRate=" + requestedRate + "Hz, lowLatency=" + lowLatencyMode + ")");
 
         try {
             if (Looper.getMainLooper() == null) {
@@ -422,7 +443,7 @@ public final class RootLoopbackDaemon {
             }
             sAudioManager = audioManager;
 
-            final Object mixingRule = buildAudioMixingRule(targetUid);
+            final Object mixingRule = buildAudioMixingRule(targetUid, excludeUid);
 
             final FormatCandidate[] candidates = new FormatCandidate[]{
                     new FormatCandidate(AudioFormat.ENCODING_PCM_FLOAT, FMT_FLOAT32_LE, 4, "PCM_FLOAT"),
@@ -477,10 +498,10 @@ public final class RootLoopbackDaemon {
                 logErr("AudioPolicy REGISTERED (ROUTE_FLAG_LOOP_BACK, uid=" + targetUid
                         + ", rate=" + requestedRate + "Hz, fmt=" + candidate.name + ")");
 
-                // 3-tier AudioRecord creation (prefer 200ms buffer + SUBMIX_FIXED_VOLUME)
-                AudioRecord rec = buildCustomSubmixAudioRecord(rootContext, mix, requestedRate, candidate, outBufBytes);
+                // 3-tier AudioRecord creation (40ms low-latency or 200ms Hi-Fi buffer + SUBMIX_FIXED_VOLUME)
+                AudioRecord rec = buildCustomSubmixAudioRecord(rootContext, mix, requestedRate, candidate, lowLatencyMode, outBufBytes);
                 if (rec == null) {
-                    rec = buildCustomSubmixAudioRecord(systemContext, mix, requestedRate, candidate, outBufBytes);
+                    rec = buildCustomSubmixAudioRecord(systemContext, mix, requestedRate, candidate, lowLatencyMode, outBufBytes);
                 }
                 if (rec == null) {
                     rec = createSinkViaAudioPolicy(policy, mix, candidate, outBufBytes);
@@ -545,7 +566,8 @@ public final class RootLoopbackDaemon {
                     int capTid = Process.myTid();
                     int actualRate = finalRecord.getSampleRate();
                     int frameBytes = finalFmt.bytesPerSample * CHANNELS;
-                    int chunkFrames = Math.max(128, actualRate / 50); // 20ms aligned chunk
+                    // 10ms chunk for 60ms rhythm-game low-latency mode; 20ms chunk for Hi-Fi mode
+                    int chunkFrames = Math.max(128, lowLatencyMode ? (actualRate / 100) : (actualRate / 50));
                     int chunkBytes = chunkFrames * frameBytes;
 
                     ByteBuffer directBuf = ByteBuffer.allocateDirect(chunkBytes).order(ByteOrder.LITTLE_ENDIAN);

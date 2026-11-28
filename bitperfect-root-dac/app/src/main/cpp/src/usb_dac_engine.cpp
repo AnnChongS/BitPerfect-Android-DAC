@@ -6,11 +6,13 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <fcntl.h>
 #include <iomanip>
 #include <libusb.h>
 #include <set>
 #include <sstream>
 #include <thread>
+#include <unistd.h>
 
 namespace bitperfect {
 
@@ -40,7 +42,27 @@ bool altSupportsRate(const uac::AudioStreamAltSetting& alt, uint32_t sampleRate)
 } // namespace
 
 UsbDacEngine::~UsbDacEngine() {
-    close(true, false);
+    close();
+}
+
+void UsbDacEngine::setTraceFilePath(const std::string& path) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    traceFilePath_ = path;
+}
+
+void UsbDacEngine::writeTrace(const std::string& step, bool truncate) const {
+    if (traceFilePath_.empty()) return;
+    int flags = O_WRONLY | O_CREAT | (truncate ? O_TRUNC : O_APPEND);
+    int fd = ::open(traceFilePath_.c_str(), flags, 0600);
+    if (fd < 0) return;
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()
+    ).count();
+    std::string line = std::to_string(ms) + " " + step + "\n";
+    ssize_t ignored = ::write(fd, line.data(), line.size());
+    (void)ignored;
+    ::fsync(fd);
+    ::close(fd);
 }
 
 bool UsbDacEngine::initLibusbContext(std::string& outError) {
@@ -142,15 +164,102 @@ void UsbDacEngine::claimAudioInterfacesLocked() {
     }
     libusb_free_config_descriptor(config);
 
-    // Stage 1: Detach & claim ONLY Playback AudioStreaming interface(s) (e.g. IF#2) FIRST!
+    if (!isQualcommPlatform_) {
+        // Universal Offload-Safe Detach Sequence (Xiaomi XRING O1 / Exynos / MediaTek / Tensor / Generic ARM):
+        //  1. Detach primary AudioControl IF#0 FIRST so snd-usb-audio / xring_usb_adsp_v1 / mtk-usb-offload
+        //     cleanly executes usb_audio_disconnect() and exits ADSP offload mode atomically.
+        //  2. Wait 50ms for kernel offload teardown to settle.
+        //  3. Detach any still-attached sibling Capture/Playback interfaces (never leaving offload half-bound).
+        //  4. Claim IF#0 & Playback IF#2 cleanly with ZERO Stage-1 ISO warmup and ZERO illegal clear_halt!
+        for (int acIf : controlIfaces) {
+            writeTrace("ENTER kernel_driver_active(AC IF#" + std::to_string(acIf) + ")");
+            int active = libusb_kernel_driver_active(handle_, acIf);
+            writeTrace("OK kernel_driver_active(AC IF#" + std::to_string(acIf) + ")=" + std::to_string(active));
+            if (active == 1) {
+                writeTrace("ENTER detach_kernel_driver(AC IF#" + std::to_string(acIf) + ")");
+                int detachRc = libusb_detach_kernel_driver(handle_, acIf);
+                writeTrace("OK detach_kernel_driver(AC IF#" + std::to_string(acIf) + ")=" + libusb_error_name(detachRc));
+                BP_LOGI("[Universal-1] libusb_detach_kernel_driver(AudioControl IF#%d) -> %s",
+                        acIf, libusb_error_name(detachRc));
+            }
+        }
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+        // Verify sibling Capture/Mic interfaces were released by usb_audio_disconnect(); detach if still active
+        for (int micIf : captureStreamIfaces) {
+            int active = libusb_kernel_driver_active(handle_, micIf);
+            BP_LOGI("[Universal-2] Capture IF#%d kernel_driver_active=%d (after IF#0 detach)", micIf, active);
+            if (active == 1) {
+                writeTrace("ENTER detach_kernel_driver(Mic IF#" + std::to_string(micIf) + ")");
+                int detachRc = libusb_detach_kernel_driver(handle_, micIf);
+                writeTrace("OK detach_kernel_driver(Mic IF#" + std::to_string(micIf) + ")=" + libusb_error_name(detachRc));
+                BP_LOGI("[Universal-2] libusb_detach_kernel_driver(Mic IF#%d) -> %s",
+                        micIf, libusb_error_name(detachRc));
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            }
+        }
+
+        // Verify & detach Playback interfaces if still kernel-bound
+        for (int ifNum : playbackStreamIfaces) {
+            int active = libusb_kernel_driver_active(handle_, ifNum);
+            BP_LOGI("[Universal-2] Playback IF#%d kernel_driver_active=%d (after IF#0 detach)", ifNum, active);
+            if (active == 1) {
+                writeTrace("ENTER detach_kernel_driver(Playback IF#" + std::to_string(ifNum) + ")");
+                int detachRc = libusb_detach_kernel_driver(handle_, ifNum);
+                writeTrace("OK detach_kernel_driver(Playback IF#" + std::to_string(ifNum) + ")=" + libusb_error_name(detachRc));
+                BP_LOGI("[Universal-2] libusb_detach_kernel_driver(Playback IF#%d) -> %s",
+                        ifNum, libusb_error_name(detachRc));
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            }
+        }
+
+        // Claim AudioControl IF#0 then Playback IF#2 (pure interface claim — ZERO ISO traffic during inspect!)
+        for (int acIf : controlIfaces) {
+            writeTrace("ENTER claim_interface(AC IF#" + std::to_string(acIf) + ")");
+            int claimRc = libusb_claim_interface(handle_, acIf);
+            writeTrace("OK claim_interface(AC IF#" + std::to_string(acIf) + ")=" + libusb_error_name(claimRc));
+            if (claimRc == LIBUSB_SUCCESS) {
+                claimedInterfaces_.push_back(acIf);
+                BP_LOGI("[Universal-3] libusb claimed AudioControl IF#%d successfully", acIf);
+            } else {
+                BP_LOGW("[Universal-3] libusb_claim_interface(AudioControl IF#%d) returned %s",
+                        acIf, libusb_error_name(claimRc));
+            }
+        }
+
+        if (!controlIfaces.empty() && !playbackStreamIfaces.empty()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+
+        for (int ifNum : playbackStreamIfaces) {
+            writeTrace("ENTER claim_interface(Playback IF#" + std::to_string(ifNum) + ")");
+            int claimRc = libusb_claim_interface(handle_, ifNum);
+            writeTrace("OK claim_interface(Playback IF#" + std::to_string(ifNum) + ")=" + libusb_error_name(claimRc));
+            if (claimRc == LIBUSB_SUCCESS) {
+                claimedInterfaces_.push_back(ifNum);
+                BP_LOGI("[Universal-3] libusb claimed Playback IF#%d successfully (跳过 Stage-1 ISO 预握手)", ifNum);
+            } else {
+                BP_LOGW("[Universal-3] libusb_claim_interface(Playback IF#%d) returned %s",
+                        ifNum, libusb_error_name(claimRc));
+            }
+        }
+        return;
+    }
+
+    // Qualcomm Snapdragon Stage 1: Detach & claim ONLY Playback AudioStreaming interface(s) (e.g. IF#2) FIRST!
     for (int ifNum : playbackStreamIfaces) {
         int active = libusb_kernel_driver_active(handle_, ifNum);
         if (active == 1) {
+            writeTrace("ENTER qcom_detach(Playback IF#" + std::to_string(ifNum) + ")");
             int detachRc = libusb_detach_kernel_driver(handle_, ifNum);
+            writeTrace("OK qcom_detach(Playback IF#" + std::to_string(ifNum) + ")=" + libusb_error_name(detachRc));
             BP_LOGI("[Stage-1] libusb_detach_kernel_driver(Playback IF#%d) -> %s",
                     ifNum, libusb_error_name(detachRc));
         }
+        writeTrace("ENTER qcom_claim(Playback IF#" + std::to_string(ifNum) + ")");
         int claimRc = libusb_claim_interface(handle_, ifNum);
+        writeTrace("OK qcom_claim(Playback IF#" + std::to_string(ifNum) + ")=" + libusb_error_name(claimRc));
         if (claimRc == LIBUSB_SUCCESS) {
             claimedInterfaces_.push_back(ifNum);
             BP_LOGI("[Stage-1] libusb claimed Playback IF#%d successfully", ifNum);
@@ -160,12 +269,11 @@ void UsbDacEngine::claimAudioInterfacesLocked() {
         }
     }
 
-    // Stage 1b: 4ms silent ISO warm-up handshake while IF#0 is still untouched
+    // Qualcomm-only Stage-1 silent ISO warm-up (WITHOUT illegal libusb_clear_halt on ISO endpoint!)
     if (ctx_ && warmupIfNum >= 0 && warmupAltNum > 0 && warmupEpAddr != 0 && warmupMaxPkt > 0) {
         int rcAlt = libusb_set_interface_alt_setting(handle_, warmupIfNum, warmupAltNum);
         if (rcAlt == LIBUSB_SUCCESS) {
-            libusb_clear_halt(handle_, warmupEpAddr);
-            constexpr int kWarmupPkts = 32;
+            constexpr int kWarmupPkts = 32; // 4ms at High-Speed bInterval=1
             const int pktBytes = std::min<int>(static_cast<int>(warmupMaxPkt), 192);
             std::vector<uint8_t> zeroBuf(static_cast<size_t>(kWarmupPkts * pktBytes), 0u);
             libusb_transfer* xfer = libusb_alloc_transfer(kWarmupPkts);
@@ -183,7 +291,7 @@ void UsbDacEngine::claimAudioInterfacesLocked() {
                 );
                 libusb_set_iso_packet_lengths(xfer, static_cast<unsigned int>(pktBytes));
                 if (libusb_submit_transfer(xfer) == LIBUSB_SUCCESS) {
-                    struct timeval tv{0, 40000};
+                    struct timeval tv{0, 40000}; // 40ms max wait
                     for (int spin = 0; spin < 4 && !completed; ++spin) {
                         libusb_handle_events_timeout_completed(ctx_, &tv, &completed);
                     }
@@ -201,8 +309,11 @@ void UsbDacEngine::claimAudioInterfacesLocked() {
         }
     }
 
-    // Stage 2: Detach & claim AudioControl IF#0 ONLY (Capture/Mic IF#1 is NEVER touched so
-    // ADC ClockSource #27 stays completely isolated from Playback ClockSource #30 @ 192kHz!)
+    if (!playbackStreamIfaces.empty() && !controlIfaces.empty()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+
+    // Qualcomm Stage 2: Detach & claim AudioControl IF#0 ONLY
     for (int acIf : controlIfaces) {
         int active = libusb_kernel_driver_active(handle_, acIf);
         if (active == 1) {
@@ -221,8 +332,21 @@ void UsbDacEngine::claimAudioInterfacesLocked() {
     }
 
     for (int micIf : captureStreamIfaces) {
-        BP_LOGI("[Stage-2] 跳过麦克风接口 IF#%d (保持不剥离，隔离 ADC ClockSource #27)", micIf);
+        BP_LOGI("[Stage-2] 跳过麦克风接口 IF#%d (高通模式保持不剥离，隔离 ADC ClockSource)", micIf);
     }
+}
+
+int UsbDacEngine::controlTransferAcLocked(
+    uint8_t bmRequestType,
+    uint8_t bRequest,
+    uint16_t wValue,
+    uint16_t wIndex,
+    uint8_t* data,
+    uint16_t wLength,
+    unsigned int timeoutMs
+) {
+    if (!handle_) return LIBUSB_ERROR_NO_DEVICE;
+    return libusb_control_transfer(handle_, bmRequestType, bRequest, wValue, wIndex, data, wLength, timeoutMs);
 }
 
 bool UsbDacEngine::openAndInspect(
@@ -231,42 +355,59 @@ bool UsbDacEngine::openAndInspect(
     uint16_t fallbackPid,
     const std::string& fallbackName,
     double initialVolumeDb,
+    bool isQualcommPlatform,
     std::string& outReport,
     std::string& outProfileJson,
     std::string& outError
 ) {
     std::lock_guard<std::mutex> lock(mutex_);
-    closeLocked(false, false);
+    closeLocked(false);
+
+    isQualcommPlatform_ = isQualcommPlatform;
+    isoStreamer_.setTraceCallback([this](const char* msg) {
+        writeTrace(msg);
+    });
+    writeTrace(std::string("START openAndInspect fd=") + std::to_string(fd) +
+               " isQcom=" + (isQualcommPlatform_ ? "1" : "0"), true);
 
     if (fd < 0) {
         outError = "Invalid USB file descriptor (< 0)";
         BP_LOGE("%s", outError.c_str());
+        writeTrace("FAIL invalid_fd");
         return false;
     }
 
     if (!initLibusbContext(outError)) {
+        writeTrace("FAIL initLibusbContext");
         return false;
     }
 
-    BP_LOGI("Wrapping Android USB fd=%d via libusb_wrap_sys_device...", fd);
+    BP_LOGI("Wrapping Android USB fd=%d via libusb_wrap_sys_device (strategy=%s)...",
+            fd, isQualcommPlatform_ ? "Qualcomm-TwoStage" : "Universal-OffloadSafe");
+    writeTrace("ENTER libusb_wrap_sys_device");
     int rc = libusb_wrap_sys_device(ctx_, static_cast<intptr_t>(fd), &handle_);
     if (rc != LIBUSB_SUCCESS || !handle_) {
         outError = std::string("libusb_wrap_sys_device(fd=") + std::to_string(fd) +
                    ") failed: " + libusb_error_name(rc);
         BP_LOGE("%s", outError.c_str());
-        closeLocked(false, false);
+        writeTrace("FAIL libusb_wrap_sys_device");
+        closeLocked();
         return false;
     }
+    writeTrace("OK libusb_wrap_sys_device");
     BP_LOGI("libusb_wrap_sys_device succeeded (handle=%p)", static_cast<void*>(handle_));
 
     claimAudioInterfacesLocked();
 
+    writeTrace("ENTER UacParser::parseFromLibusbDevice");
     if (!uac::UacParser::parseFromLibusbDevice(
             handle_, fallbackVid, fallbackPid, fallbackName, profile_, outError)) {
         BP_LOGE("UAC descriptor parsing failed: %s", outError.c_str());
-        closeLocked(false, false);
+        writeTrace("FAIL UacParser");
+        closeLocked();
         return false;
     }
+    writeTrace("OK UacParser::parseFromLibusbDevice");
 
     isOpen_ = true;
     outReport = uac::UacParser::formatDiagnosticReport(profile_);
@@ -278,33 +419,37 @@ bool UsbDacEngine::openAndInspect(
         BP_LOGI("%s", line.c_str());
     }
 
-    // Ensure claimed Playback AudioStreaming interface(s) start cleanly in Alt#0 (zero-bandwidth idle)
-    resetAllStreamingInterfacesToAlt0Locked();
-
-    // Initialize DAC hardware volume to requested initialVolumeDb (0.00 dB unity by default)
-    if (profile_.hasPlaybackFeatureUnit) {
-        unmuteFeatureUnitLocked();
-        if (profile_.playbackFeatureUnit.masterVolume || profile_.playbackFeatureUnit.channelVolume) {
-            std::string volErr;
-            const double targetDb = std::isfinite(initialVolumeDb) ? initialVolumeDb : 0.0;
-            if (!setHardwareVolumeDbLocked(targetDb, volErr)) {
-                BP_LOGW("Initial %.2f dB hardware volume init failed: %s", targetDb, volErr.c_str());
-            }
-        }
+    // On Qualcomm, ensure claimed AudioStreaming interfaces start in Alt#0.
+    // On non-Qualcomm SoCs (XRING/Exynos/MTK), freshly detached AS interfaces are already idle in Alt#0;
+    // avoid redundant SET_INTERFACE during pure descriptor inspection.
+    if (isQualcommPlatform_) {
+        resetAllStreamingInterfacesToAlt0Locked();
     }
 
+    // Initialize DAC hardware volume (uses saved user dB so volume never jumps to 0 dB!)
+    if (profile_.hasPlaybackFeatureUnit) {
+        writeTrace("ENTER init_hardware_volume");
+        unmuteFeatureUnitLocked();
+        if (profile_.playbackFeatureUnit.masterVolume || profile_.playbackFeatureUnit.channelVolume) {
+            currentVolumeDb_.store(initialVolumeDb, std::memory_order_relaxed);
+            std::string volErr;
+            if (!setHardwareVolumeDbLocked(initialVolumeDb, volErr)) {
+                BP_LOGW("Initial %.2f dB hardware volume init failed (will re-apply after SET_INTERFACE): %s",
+                        initialVolumeDb, volErr.c_str());
+            }
+        }
+        writeTrace("OK init_hardware_volume");
+    }
+
+    writeTrace("DONE openAndInspect");
     return true;
 }
 
 void UsbDacEngine::resetAllStreamingInterfacesToAlt0Locked() {
     if (!handle_) return;
-    std::set<int> claimedSet(claimedInterfaces_.begin(), claimedInterfaces_.end());
     std::set<int> streamingIfs;
-    for (const auto& alt : profile_.playbackAltSettings) {
-        if (alt.interfaceNumber >= 0 && claimedSet.count(alt.interfaceNumber) > 0) {
-            streamingIfs.insert(alt.interfaceNumber);
-        }
-    }
+    // Strictly reset ONLY AudioStreaming interfaces actually claimed by libusb (e.g. IF#2),
+    // never touching unclaimed Capture/Mic IF#1!
     for (int ifNum : claimedInterfaces_) {
         if (ifNum >= 0 && ifNum != profile_.topology.controlInterfaceNumber) {
             streamingIfs.insert(ifNum);
@@ -333,8 +478,8 @@ void UsbDacEngine::unmuteFeatureUnitLocked() {
     if (fu.masterMute) {
         uint16_t wValue = static_cast<uint16_t>((uac::FU_MUTE_CONTROL << 8) | 0u);
         uint16_t wIndex = static_cast<uint16_t>((static_cast<uint16_t>(fu.id) << 8) | (acIf & 0xFF));
-        int rc = libusb_control_transfer(
-            handle_, uac::REQ_TYPE_CLASS_IF_OUT, reqCode, wValue, wIndex, &unmuteVal, 1, 500
+        int rc = controlTransferAcLocked(
+            uac::REQ_TYPE_CLASS_IF_OUT, reqCode, wValue, wIndex, &unmuteVal, 1, 500
         );
         BP_LOGI("Unmute FU#%u Master(ch=0) -> %s", fu.id, rc == 1 ? "OK" : libusb_error_name(rc));
     } else if (fu.channelMute) {
@@ -342,8 +487,8 @@ void UsbDacEngine::unmuteFeatureUnitLocked() {
         for (uint8_t ch = 1; ch <= chCount; ++ch) {
             uint16_t wValue = static_cast<uint16_t>((uac::FU_MUTE_CONTROL << 8) | ch);
             uint16_t wIndex = static_cast<uint16_t>((static_cast<uint16_t>(fu.id) << 8) | (acIf & 0xFF));
-            int rc = libusb_control_transfer(
-                handle_, uac::REQ_TYPE_CLASS_IF_OUT, reqCode, wValue, wIndex, &unmuteVal, 1, 500
+            int rc = controlTransferAcLocked(
+                uac::REQ_TYPE_CLASS_IF_OUT, reqCode, wValue, wIndex, &unmuteVal, 1, 500
             );
             BP_LOGI("Unmute FU#%u ch=%u -> %s", fu.id, ch, rc == 1 ? "OK" : libusb_error_name(rc));
         }
@@ -398,12 +543,28 @@ bool UsbDacEngine::setHardwareVolumeDbLocked(double db, std::string& outError) {
         (static_cast<uint16_t>(fu.id) << 8) | (static_cast<uint16_t>(acIf) & 0xFFu)
     );
 
+    // Always record target hardware gain first so configureHardwareLocked() can re-enforce it
+    // after SET_INTERFACE(Alt#X) even if an early SET_CUR returns transient LIBUSB_ERROR_PIPE.
+    currentVolumeDb_.store(q88 / 256.0, std::memory_order_relaxed);
+
+    auto writeVolumeWithRetry = [&](uint8_t channel) -> int {
+        const uint16_t wValue = static_cast<uint16_t>((uac::FU_VOLUME_CONTROL << 8) | channel);
+        int rc = LIBUSB_ERROR_OTHER;
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            rc = controlTransferAcLocked(
+                uac::REQ_TYPE_CLASS_IF_OUT, reqCode, wValue, wIndex, payload, 2, 500
+            );
+            if (rc == 2) return rc;
+            if (attempt < 2) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            }
+        }
+        return rc;
+    };
+
     bool anyOk = false;
     if (fu.masterVolume) {
-        uint16_t wValue = static_cast<uint16_t>((uac::FU_VOLUME_CONTROL << 8) | 0u);
-        int rc = libusb_control_transfer(
-            handle_, uac::REQ_TYPE_CLASS_IF_OUT, reqCode, wValue, wIndex, payload, 2, 500
-        );
+        int rc = writeVolumeWithRetry(0u);
         if (rc == 2) {
             anyOk = true;
             BP_LOGI("HW Volume FU#%u Master(ch=0) set to %.2f dB (Q8.8=%d)",
@@ -415,29 +576,26 @@ bool UsbDacEngine::setHardwareVolumeDbLocked(double db, std::string& outError) {
         const uint8_t chCount = std::max<uint8_t>(2u, fu.numLogicalChannels);
         int okChannels = 0;
         for (uint8_t ch = 1; ch <= chCount; ++ch) {
-            uint16_t wValue = static_cast<uint16_t>((uac::FU_VOLUME_CONTROL << 8) | ch);
-            int rc = libusb_control_transfer(
-                handle_, uac::REQ_TYPE_CLASS_IF_OUT, reqCode, wValue, wIndex, payload, 2, 500
-            );
+            int rc = writeVolumeWithRetry(ch);
             if (rc == 2) {
                 ++okChannels;
             } else {
-                BP_LOGW("HW Volume FU#%u ch=%u SET_CUR failed: %s",
+                BP_LOGW("HW Volume FU#%u ch=%u SET_CUR failed after 3 tries: %s",
                         fu.id, ch, libusb_error_name(rc));
             }
         }
         anyOk = (okChannels > 0);
-        if (anyOk) {
+        if (okChannels == chCount) {
             BP_LOGI("HW Volume FU#%u Per-Channel(ch=1..%u) set to %.2f dB (Q8.8=%d)",
                     fu.id, chCount, q88 / 256.0, q88);
+        } else if (okChannels > 0) {
+            BP_LOGW("HW Volume FU#%u Per-Channel PARTIAL (%d/%u ok) at %.2f dB (Q8.8=%d)",
+                    fu.id, okChannels, chCount, q88 / 256.0, q88);
         } else {
             outError = "Per-channel volume SET_CUR failed for all channels";
         }
     }
 
-    if (anyOk) {
-        currentVolumeDb_.store(q88 / 256.0, std::memory_order_relaxed);
-    }
     return anyOk;
 }
 
@@ -447,7 +605,7 @@ bool UsbDacEngine::setHardwareVolumeDb(double db, std::string& outError) {
 }
 
 void UsbDacEngine::setBufferDurationMs(int bufferMs) {
-    int clamped = std::clamp(bufferMs, 100, 600);
+    int clamped = std::clamp(bufferMs, 60, 600);
     bufferDurationMs_.store(clamped, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -534,19 +692,20 @@ bool UsbDacEngine::setUac2ClockRateLocked(
         return false;
     }
 
-    // Step 1: Route Clock Selector Units (0x0B) whose input pins contain PrimaryCS (e.g. CS#30)
+    // Step 1: Route ALL Clock Selector Units (0x0B) whose input pins contain PrimaryCS (e.g. ID=30)
+    // and verify each via GET_CUR readback.
     std::set<uint8_t> configuredSelectors;
     auto selectClockPin = [&](uint8_t selId, uint8_t pin1Based) {
         if (selId == 0 || pin1Based == 0 || !configuredSelectors.insert(selId).second) return;
         uint8_t pinByte = pin1Based;
         const uint16_t wVal = static_cast<uint16_t>((uac::UAC2_CX_CLOCK_SELECTOR_CTRL << 8) | 0u);
         const uint16_t wIdx = static_cast<uint16_t>((static_cast<uint16_t>(selId) << 8) | (acIf & 0xFF));
-        int rcSet = libusb_control_transfer(
-            handle_, uac::REQ_TYPE_CLASS_IF_OUT, uac::UAC2_REQ_CUR, wVal, wIdx, &pinByte, 1, 1000
+        int rcSet = controlTransferAcLocked(
+            uac::REQ_TYPE_CLASS_IF_OUT, uac::UAC2_REQ_CUR, wVal, wIdx, &pinByte, 1, 1000
         );
         uint8_t readPin = 0;
-        int rcGet = libusb_control_transfer(
-            handle_, uac::REQ_TYPE_CLASS_IF_IN, uac::UAC2_REQ_CUR, wVal, wIdx, &readPin, 1, 500
+        int rcGet = controlTransferAcLocked(
+            uac::REQ_TYPE_CLASS_IF_IN, uac::UAC2_REQ_CUR, wVal, wIdx, &readPin, 1, 500
         );
         BP_LOGI("UAC2 ClockSelector #%u -> pin=%u (target CS#%u) | SET_CUR=%s, GET_CUR=%s (readbackPin=%u)",
                 selId, pin1Based, clockId,
@@ -567,8 +726,7 @@ bool UsbDacEngine::setUac2ClockRateLocked(
         }
     }
 
-    // Step 2: Program ONLY Primary Playback ClockSource (e.g. CS#30 on Quark 2) to target sample rate
-    // (Secondary ADC ClockSource #27 is intentionally untouched so 44.1k..192k..384k lock purely!)
+    // Step 2: Program Primary ClockSource (e.g. CS#30) to target sample rate + verify GET_CUR & CLOCK_VALID == 1
     uint8_t ratePayload[4] = {
         static_cast<uint8_t>(sampleRate & 0xFFu),
         static_cast<uint8_t>((sampleRate >> 8) & 0xFFu),
@@ -578,8 +736,8 @@ bool UsbDacEngine::setUac2ClockRateLocked(
     const uint16_t wValue = static_cast<uint16_t>(uac::UAC2_CS_SAM_FREQ_CONTROL << 8);
     const uint16_t wIndex = static_cast<uint16_t>((static_cast<uint16_t>(clockId) << 8) | (acIf & 0xFF));
 
-    int rc = libusb_control_transfer(
-        handle_, uac::REQ_TYPE_CLASS_IF_OUT, uac::UAC2_REQ_CUR, wValue, wIndex, ratePayload, 4, 1000
+    int rc = controlTransferAcLocked(
+        uac::REQ_TYPE_CLASS_IF_OUT, uac::UAC2_REQ_CUR, wValue, wIndex, ratePayload, 4, 1000
     );
     if (rc != 4) {
         outError = std::string("UAC2 ClockSource #") + std::to_string(clockId) +
@@ -590,8 +748,8 @@ bool UsbDacEngine::setUac2ClockRateLocked(
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
 
     uint8_t verifyBuf[4] = {0, 0, 0, 0};
-    int rcGet = libusb_control_transfer(
-        handle_, uac::REQ_TYPE_CLASS_IF_IN, uac::UAC2_REQ_CUR, wValue, wIndex, verifyBuf, 4, 1000
+    int rcGet = controlTransferAcLocked(
+        uac::REQ_TYPE_CLASS_IF_IN, uac::UAC2_REQ_CUR, wValue, wIndex, verifyBuf, 4, 1000
     );
     if (rcGet == 4) {
         outVerifiedRate = readLe32(verifyBuf);
@@ -606,8 +764,8 @@ bool UsbDacEngine::setUac2ClockRateLocked(
     uint8_t validByte = 0;
     const uint16_t wValidVal = static_cast<uint16_t>(uac::UAC2_CS_CLOCK_VALID_CONTROL << 8);
     for (int attempt = 0; attempt < 5; ++attempt) {
-        int rcValid = libusb_control_transfer(
-            handle_, uac::REQ_TYPE_CLASS_IF_IN, uac::UAC2_REQ_CUR, wValidVal, wIndex, &validByte, 1, 300
+        int rcValid = controlTransferAcLocked(
+            uac::REQ_TYPE_CLASS_IF_IN, uac::UAC2_REQ_CUR, wValidVal, wIndex, &validByte, 1, 300
         );
         if (rcValid == 1) {
             if (validByte == 1) {
@@ -625,6 +783,8 @@ bool UsbDacEngine::setUac2ClockRateLocked(
         }
     }
 
+    // Note: Do NOT touch secondary ADC/Mic ClockSources (e.g. CS#27 for IF#1 Mic on Quark 2),
+    // as IF#1 is intentionally left untouched on the kernel driver.
     return true;
 }
 
@@ -673,60 +833,88 @@ bool UsbDacEngine::configureHardwareLocked(
     std::string& outError
 ) {
     BP_LOGI("Configuring DAC hardware: IF#%d Alt#%d (%s, %uch) @ %u Hz "
-            "(strict UAC2 sequence: Playback Alt#0 -> ClockSelector/ClockSource -> clear_halt -> Alt#%d)",
+            "(USB 2.0 spec-strict UAC2 sequence: AS Alt#0 -> ClockSelector/ClockSource -> Alt#%d, zero clear_halt)",
             alt.interfaceNumber, alt.altSetting,
             uac::pcmFormatToString(alt.pcmFormat), alt.channels, sampleRate, alt.altSetting);
 
-    // Step 1: Force claimed Playback AudioStreaming interface(s) into Alt#0 first!
+    writeTrace("ENTER configureHardware rate=" + std::to_string(sampleRate) +
+               " IF#" + std::to_string(alt.interfaceNumber) + " Alt#" + std::to_string(alt.altSetting));
+
+    // Step 1: Ensure AudioStreaming interface is in Alt#0 (zero-bandwidth idle) before programming UAC2 clock
+    writeTrace("ENTER resetAllStreamingInterfacesToAlt0");
     resetAllStreamingInterfacesToAlt0Locked();
+    writeTrace("OK resetAllStreamingInterfacesToAlt0");
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
 
     uint32_t verifiedRate = 0;
     if (alt.version == uac::UacVersion::Uac2) {
-        // Step 2 (strictly while in Alt#0!): Lock Clock Selector(s) + Primary Playback ClockSource #30
+        // Step 2 (strictly while in Alt#0!): Lock Clock Selector(s) + ClockSource
+        writeTrace("ENTER setUac2ClockRate");
         if (!setUac2ClockRateLocked(alt, sampleRate, verifiedRate, outError)) {
+            writeTrace("FAIL setUac2ClockRate");
             return false;
         }
+        writeTrace("OK setUac2ClockRate verified=" + std::to_string(verifiedRate));
 
-        // Step 3: Clear any stale endpoint HALT/toggle before activating Isochronous AltSetting
-        int rcHalt = libusb_clear_halt(handle_, alt.dataEndpointAddr);
-        BP_LOGI("libusb_clear_halt(EP 0x%02X) -> %s",
-                alt.dataEndpointAddr,
-                rcHalt == LIBUSB_SUCCESS ? "OK" : libusb_error_name(rcHalt));
+        // Note: NEVER call libusb_clear_halt() on Isochronous endpoints (USB 2.0 §5.6.4 forbids
+        // HALT on ISO endpoints; calling xhci_endpoint_reset while in Alt#0 deadlocks custom xHCI drivers!).
 
-        // Step 4 (FINAL step!): Activate Playback AltSetting AFTER clock lock
+        // Step 3: Activate Playback AltSetting AFTER clocks are locked so DAC latches
+        // its internal digital oversampling filter & MCLK/BCLK/LRCK dividers at the exact target rate!
+        writeTrace("ENTER set_interface_alt_setting(IF#" + std::to_string(alt.interfaceNumber) +
+                   ", Alt#" + std::to_string(alt.altSetting) + ")");
         int rcAlt = libusb_set_interface_alt_setting(handle_, alt.interfaceNumber, alt.altSetting);
         if (rcAlt != LIBUSB_SUCCESS) {
             outError = std::string("libusb_set_interface_alt_setting(IF#") +
                        std::to_string(alt.interfaceNumber) + ", Alt#" +
                        std::to_string(alt.altSetting) + ") failed: " + libusb_error_name(rcAlt);
             BP_LOGE("%s", outError.c_str());
+            writeTrace("FAIL set_interface_alt_setting");
             return false;
         }
+        writeTrace("OK set_interface_alt_setting");
         BP_LOGI("Activated AudioStreaming IF#%d Alt#%d (%s) AFTER clock lock @ %u Hz",
                 alt.interfaceNumber, alt.altSetting, uac::pcmFormatToString(alt.pcmFormat), verifiedRate);
     } else {
+        // UAC 1.0 sets sampling frequency on the active streaming endpoint
+        writeTrace("ENTER uac1_set_interface_alt_setting");
         int rcAlt = libusb_set_interface_alt_setting(handle_, alt.interfaceNumber, alt.altSetting);
         if (rcAlt != LIBUSB_SUCCESS) {
             outError = std::string("libusb_set_interface_alt_setting(IF#") +
                        std::to_string(alt.interfaceNumber) + ", Alt#" +
                        std::to_string(alt.altSetting) + ") failed: " + libusb_error_name(rcAlt);
             BP_LOGE("%s", outError.c_str());
+            writeTrace("FAIL uac1_set_interface_alt_setting");
             return false;
         }
+        writeTrace("OK uac1_set_interface_alt_setting");
         BP_LOGI("Activated AudioStreaming IF#%d Alt#%d (%s)",
                 alt.interfaceNumber, alt.altSetting, uac::pcmFormatToString(alt.pcmFormat));
         if (!setUac1ClockRateLocked(alt, sampleRate, verifiedRate, outError)) {
+            writeTrace("FAIL setUac1ClockRate");
             return false;
         }
     }
 
-    // Step 5: Allow DAC PLL & oversampling digital filter to settle before submitting ISO URBs
+    // Step 4: Allow DAC PLL, digital filter & unmute relay to settle cleanly before submitting ISO URBs
     std::this_thread::sleep_for(std::chrono::milliseconds(15));
+
+    // Step 5: Re-enforce hardware volume AFTER SET_INTERFACE(Alt#X) so DAC chips that reset
+    // internal FeatureUnit gain to 0.0 dB on rate/bit-depth switches (or transiently returned PIPE
+    // before AltSetting activation) NEVER blast the user's ears!
+    if (profile_.hasPlaybackFeatureUnit &&
+        (profile_.playbackFeatureUnit.masterVolume || profile_.playbackFeatureUnit.channelVolume)) {
+        const double targetVolDb = currentVolumeDb_.load(std::memory_order_relaxed);
+        std::string volErr;
+        if (!setHardwareVolumeDbLocked(targetVolDb, volErr)) {
+            BP_LOGW("Post-AltSetting HW volume re-apply (%.2f dB) failed: %s", targetVolDb, volErr.c_str());
+        }
+    }
 
     activeAlt_ = alt;
     activeSampleRate_ = sampleRate;
     hardwareConfigured_ = true;
+    writeTrace("DONE configureHardware");
     return true;
 }
 
@@ -773,7 +961,7 @@ bool UsbDacEngine::startSineTest(uint32_t sampleRate, int preferredBitDepth, std
 
     if (!isoStreamer_.start(
             ctx_, handle_, profile_.usbSpeed, altCopy, sampleRate,
-            &ringBuffer_, targetBufBytes, outError)) {
+            &ringBuffer_, targetBufBytes, !isQualcommPlatform_, outError)) {
         stopStreamLocked();
         return false;
     }
@@ -822,14 +1010,14 @@ bool UsbDacEngine::prepareCaptureStream(
         return false;
     }
 
-    // 4. Arm live capture pre-fill gate (USB ISO URBs auto-start once buffer hits >= 60% watermark)
+    // 4. Arm live capture pre-fill gate (USB ISO URBs auto-start once buffer hits >= 50% watermark)
     const size_t frameBytes = pcmFrameBytes(altCopy.pcmFormat, altCopy.channels);
     const size_t targetBytes = computeTargetBufferBytes(sampleRate, frameBytes);
     captureDacFormat_ = altCopy.pcmFormat;
     captureDacChannels_ = altCopy.channels;
     captureSampleRate_ = sampleRate;
     captureTargetBytes_.store(targetBytes, std::memory_order_relaxed);
-    captureScratch_.reserve(131072u);
+    captureScratch_.reserve(65536u);
     capturePrefilling_.store(true, std::memory_order_release);
     captureArmed_.store(true, std::memory_order_release);
 
@@ -839,23 +1027,18 @@ bool UsbDacEngine::prepareCaptureStream(
     outConfig.altSetting = altCopy.altSetting;
     outConfig.pcmFormat = altCopy.pcmFormat;
 
-    BP_LOGI("Capture pipeline armed: DAC IF#%d Alt#%d %s @ %u Hz (waiting for >=60%% of %d ms pre-fill, directBurst=%d)",
+    BP_LOGI("Capture pipeline armed: DAC IF#%d Alt#%d %s @ %u Hz (waiting for >=60%% of %d ms pre-fill)",
             altCopy.interfaceNumber, altCopy.altSetting,
             uac::pcmFormatToString(altCopy.pcmFormat), sampleRate,
-            bufferDurationMs_.load(std::memory_order_relaxed),
-            directBurstMode_.load(std::memory_order_relaxed) ? 1 : 0);
+            bufferDurationMs_.load(std::memory_order_relaxed));
     return true;
 }
 
 void UsbDacEngine::flushCaptureBuffer() {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!captureArmed_.load(std::memory_order_acquire)) return;
-    if (capturePrefilling_.load(std::memory_order_acquire) && ringBuffer_.availableRead() == 0) {
+    if (!isOpen_ || !handle_ || !hardwareConfigured_ || !captureArmed_.load(std::memory_order_acquire)) {
         return;
     }
-
-    // Drain in-flight URBs (~4ms) WITHOUT resetting DAC AltSetting or ClockSource #30 so
-    // pause / seek / same-rate track skip is click-free and instantaneous!
     capturePrefilling_.store(true, std::memory_order_release);
     isoStreamer_.stop();
     ringBuffer_.reset();
@@ -863,8 +1046,18 @@ void UsbDacEngine::flushCaptureBuffer() {
     peakDbfs_.store(-120.0, std::memory_order_relaxed);
     driftCooldownBlocks_ = 0;
     prevBlockHadAudio_ = false;
-    BP_LOGI("Capture SPSC buffer flushed cleanly (DAC clock @ %u Hz kept locked, re-armed 60%% pre-fill)",
+    BP_LOGI("Capture SPSC buffer flushed cleanly (DAC clock @ %u Hz kept locked, re-armed pre-fill)",
             activeSampleRate_);
+}
+
+double UsbDacEngine::getBufferedDurationMs() const {
+    if (!captureArmed_.load(std::memory_order_acquire)) return 0.0;
+    const uint32_t rate = captureSampleRate_;
+    const size_t fb = pcmFrameBytes(captureDacFormat_, captureDacChannels_);
+    if (rate == 0 || fb == 0) return 0.0;
+    const size_t curBytes = ringBuffer_.availableRead();
+    return (1000.0 * static_cast<double>(curBytes)) /
+           (static_cast<double>(rate) * static_cast<double>(fb));
 }
 
 size_t UsbDacEngine::pushCapturedPcmFrames(const uint8_t* data, size_t frameCount, CapturePcmFormat srcFmt) {
@@ -883,9 +1076,9 @@ size_t UsbDacEngine::pushCapturedPcmFrames(const uint8_t* data, size_t frameCoun
     const size_t dacFrameBytes = pcmFrameBytes(captureDacFormat_, captureDacChannels_);
 
     // Dual-clock drift servo:
-    // - In LSPosed Direct mode (burstMode=true), ExoPlayer/AudioTrack can fill 150-450ms on initial
-    //   track start and then settles into exact 1.000x pacing; widen highWatermark (+400ms) so initial
-    //   bursts stay 100% Bit-Perfect (driftAdjust = 0, pure memcpy!).
+    // - In LSPosed Direct mode (burstMode=true), AudioTrack can burst 150-450ms on initial track start
+    //   and then settles into exact 1.000x pacing; widen highWatermark (+900ms) so initial bursts stay
+    //   100% Bit-Perfect (driftAdjust = 0, pure memcpy!).
     // - In Root Loopback mode (burstMode=false), keep strict [10%, 92%] deadband.
     int driftAdjust = 0;
     if (!prefilling && targetBytes > 0 && dacFrameBytes > 0) {
@@ -897,7 +1090,6 @@ size_t UsbDacEngine::pushCapturedPcmFrames(const uint8_t* data, size_t frameCoun
         const size_t highWatermark = burstMode
             ? (targetBytes + (static_cast<size_t>(captureSampleRate_) * 900u / 1000u) * dacFrameBytes)
             : ((targetBytes * 92u) / 100u);
-
         if (driftCooldownBlocks_ > 0) {
             --driftCooldownBlocks_;
         } else if (currentAvail < lowWatermark) {
@@ -927,7 +1119,7 @@ size_t UsbDacEngine::pushCapturedPcmFrames(const uint8_t* data, size_t frameCoun
     double dbfs = (stats.peakLinear > 1e-6) ? (20.0 * std::log10(stats.peakLinear)) : -120.0;
     peakDbfs_.store(dbfs, std::memory_order_relaxed);
 
-    // Detect embedded Android r_submix memset(0) silence dropouts (only relevant in fallback mode)
+    // Detect embedded Android r_submix memset(0) silence dropouts (only relevant in Root Loopback mode)
     if (!prefilling && !burstMode) {
         if (stats.zeroGapRuns > 0 && dbfs > -45.0) {
             zeroDropoutRuns_.fetch_add(stats.zeroGapRuns, std::memory_order_relaxed);
@@ -959,9 +1151,12 @@ size_t UsbDacEngine::pushCapturedPcmFrames(const uint8_t* data, size_t frameCoun
 
     const size_t written = ringBuffer_.write(captureScratch_.data(), bytesToWrite);
 
-    // Pre-fill completion trigger: 60% of targetBytes -> launch 12 USB ISO URBs
+    // Pre-fill completion trigger: 75% for low-latency rhythm-game mode (<=85ms, absorbs 24ms DMA ring),
+    // 60% for Hi-Fi mode (>85ms, e.g. 60% of 250ms = 150ms, absorbs 48ms DMA ring inside 10%..92% deadband).
     if (prefilling && targetBytes > 0) {
-        const size_t prefillThreshold = (targetBytes * 60u) / 100u;
+        const int curTargetMs = bufferDurationMs_.load(std::memory_order_relaxed);
+        const size_t prefillPct = (curTargetMs <= 85) ? 75u : 60u;
+        const size_t prefillThreshold = (targetBytes * prefillPct) / 100u;
         if (ringBuffer_.availableRead() >= prefillThreshold) {
             std::lock_guard<std::mutex> lock(mutex_);
             if (captureArmed_.load(std::memory_order_acquire) &&
@@ -970,7 +1165,7 @@ size_t UsbDacEngine::pushCapturedPcmFrames(const uint8_t* data, size_t frameCoun
                 std::string startErr;
                 if (isoStreamer_.start(
                         ctx_, handle_, profile_.usbSpeed, activeAlt_, activeSampleRate_,
-                        &ringBuffer_, targetBytes, startErr)) {
+                        &ringBuffer_, targetBytes, !isQualcommPlatform_, startErr)) {
                     capturePrefilling_.store(false, std::memory_order_release);
                     BP_LOGI("Pre-fill reached %.1f%% (%zu / %zu bytes) -> USB ISO OUT streaming ACTIVE!",
                             100.0 * static_cast<double>(ringBuffer_.availableRead()) /
@@ -1029,20 +1224,27 @@ void UsbDacEngine::stopStreamLocked() {
     ringBuffer_.reset();
 }
 
-void UsbDacEngine::close(bool restoreUnityVolume, bool resetUsbPort) {
+void UsbDacEngine::close(bool restoreUnityVolume) {
     std::lock_guard<std::mutex> lock(mutex_);
-    closeLocked(restoreUnityVolume, resetUsbPort);
+    closeLocked(restoreUnityVolume);
 }
 
-void UsbDacEngine::closeLocked(bool restoreUnityVolume, bool resetUsbPort) {
+void UsbDacEngine::closeLocked(bool restoreUnityVolume) {
+    const bool wasActive = isoStreamer_.isRunning() || hardwareConfigured_;
     stopStreamLocked();
 
     if (handle_) {
-        // 1. Return claimed Playback AudioStreaming interface(s) (IF#2) to Alt#0 (zero-bandwidth idle)
+        // 1. Universal SoC Bus Settle (30ms): wait for host xHCI/MUSB controller DMA to quiesce
+        //    after all in-flight URBs have drained, BEFORE switching Alt#0 or releasing interfaces.
+        if (wasActive) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        }
+
+        // 2. Return claimed AudioStreaming interfaces (e.g. IF#2) to Alt#0 (zero-bandwidth idle)
         resetAllStreamingInterfacesToAlt0Locked();
         hardwareConfigured_ = false;
 
-        // 2. Restore FeatureUnit volume to 0.00 dB on user release so external apps never inherit muted gain
+        // 3. Restore FeatureUnit volume to 0.00 dB ONLY on final user release (not during rate-switch rebind!)
         if (restoreUnityVolume && isOpen_ && profile_.hasPlaybackFeatureUnit) {
             unmuteFeatureUnitLocked();
             if (profile_.playbackFeatureUnit.masterVolume || profile_.playbackFeatureUnit.channelVolume) {
@@ -1053,20 +1255,23 @@ void UsbDacEngine::closeLocked(bool restoreUnityVolume, bool resetUsbPort) {
             }
         }
 
-        // 3. Release all libusb-claimed interfaces (IF#2 & IF#0)
+        // 4. Progressively release all libusb-claimed interfaces (15ms settle gap between releases)
+        //    so non-Qualcomm USB host controllers (XRING / Exynos / Dimensity) never race on usbfs teardown.
         std::set<int> releasedIfaces(claimedInterfaces_.begin(), claimedInterfaces_.end());
+        bool firstRelease = true;
         for (int ifNum : claimedInterfaces_) {
+            if (!firstRelease) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            }
+            firstRelease = false;
             int rc = libusb_release_interface(handle_, ifNum);
             BP_LOGI("libusb_release_interface(IF#%d) -> %s", ifNum, libusb_error_name(rc));
         }
         claimedInterfaces_.clear();
 
-        // 4. Optional USB port reset (off by default) + clean snd-usb-audio kernel driver re-attach
-        if (resetUsbPort) {
-            int rcReset = libusb_reset_device(handle_);
-            BP_LOGI("libusb_reset_device(handle) -> %s",
-                    rcReset == LIBUSB_SUCCESS ? "OK (USB port reset complete)" : libusb_error_name(rcReset));
-        }
+        // 5. Cleanly re-attach Linux snd-usb-audio (IF#0 first -> usb_audio_probe -> IF#2).
+        //    libusb_reset_device() is PERMANENTLY FORBIDDEN across all SoCs to prevent xHCI/MUSB
+        //    port-hangs and infinite hotplug disconnect/reconnect loops on Exynos/MediaTek/XRING.
         for (int ifNum : releasedIfaces) {
             int activeBefore = libusb_kernel_driver_active(handle_, ifNum);
             if (activeBefore == 0) {
@@ -1076,13 +1281,17 @@ void UsbDacEngine::closeLocked(bool restoreUnityVolume, bool resetUsbPort) {
                         ifNum,
                         rcAttach == LIBUSB_SUCCESS ? "OK" : libusb_error_name(rcAttach),
                         activeAfter);
+            } else {
+                BP_LOGI("[USB-REATTACH] IF#%d already re-claimed by snd-usb-audio (kernel_active=%d)",
+                        ifNum, activeBefore);
             }
         }
 
-        // 5. Close libusb device handle
+        // 6. Close libusb device handle
         libusb_close(handle_);
         handle_ = nullptr;
         BP_LOGI("libusb device handle closed");
+        writeTrace("DONE closeLocked");
     }
 
     if (ctx_) {
@@ -1097,16 +1306,6 @@ void UsbDacEngine::closeLocked(bool restoreUnityVolume, bool resetUsbPort) {
 bool UsbDacEngine::isOpen() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return isOpen_;
-}
-
-double UsbDacEngine::getBufferedDurationMs() const {
-    if (!captureArmed_.load(std::memory_order_relaxed)) return 0.0;
-    const uint32_t rate = captureSampleRate_;
-    const size_t fb = pcmFrameBytes(captureDacFormat_, captureDacChannels_);
-    if (rate == 0 || fb == 0) return 0.0;
-    const size_t curBytes = ringBuffer_.availableRead();
-    return (1000.0 * static_cast<double>(curBytes)) /
-           (static_cast<double>(rate) * static_cast<double>(fb));
 }
 
 uac::DacDeviceProfile UsbDacEngine::currentProfile() const {

@@ -1,5 +1,6 @@
 package com.bitperfect.rootdac.ui
 
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -17,6 +18,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
@@ -27,6 +29,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
@@ -35,6 +38,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -42,6 +46,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -51,18 +57,26 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.bitperfect.rootdac.BuildConfig
+import com.bitperfect.rootdac.capture.InstalledAudioApp
 import com.bitperfect.rootdac.capture.LspConnectionStatus
+import com.bitperfect.rootdac.capture.ResolvedUidApp
 import com.bitperfect.rootdac.i18n.LanguagePref
 import com.bitperfect.rootdac.i18n.RootDacStrings
 import com.bitperfect.rootdac.nativebridge.StreamTelemetry
+import com.bitperfect.rootdac.platform.SocCompatibilityProfile
+import com.bitperfect.rootdac.root.RemoteSubmixProfile
 import com.bitperfect.rootdac.root.SnifferStatus
+import com.bitperfect.rootdac.usb.CaptureScopeMode
 import com.bitperfect.rootdac.usb.DacConnectionState
 import com.bitperfect.rootdac.usb.DiscoveredUsbAudioDevice
 import com.bitperfect.rootdac.usb.LogEntry
 import com.bitperfect.rootdac.usb.RootCaptureEngineMode
 import com.bitperfect.rootdac.usb.RootLoopbackBridgeState
 import com.bitperfect.rootdac.usb.SineTestPreset
+import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
 // Unified Deep Ocean Obsidian + Glacier Cyan + Mint Emerald Hi-Fi Palette
@@ -98,19 +112,30 @@ private val SINE_PRESETS = listOf(
     SineTestPreset(192000, 24, "192 kHz")
 )
 
-private val BUFFER_PRESETS_MS = listOf(150, 300, 450, 600)
+private val BUFFER_PRESETS_MS = listOf(60, 150, 250, 300, 400)
 
 @Composable
 fun RootDacDashboardScreen(
     strings: RootDacStrings,
     languagePref: LanguagePref,
+    socProfile: SocCompatibilityProfile,
+    remoteSubmixProfile: RemoteSubmixProfile?,
     isRootGranted: Boolean?,
     isBatteryOptIgnored: Boolean,
+    xringHubDisclaimerActive: Boolean,
+    xringHubDisclaimerAccepted: Boolean,
+    xringDirectOverrideActive: Boolean,
     devices: List<DiscoveredUsbAudioDevice>,
     connectionState: DacConnectionState,
     telemetry: StreamTelemetry,
     bridgeState: RootLoopbackBridgeState,
     engineMode: RootCaptureEngineMode,
+    captureScopeMode: CaptureScopeMode,
+    selectedApp: InstalledAudioApp?,
+    trackedPlayer: ResolvedUidApp?,
+    installedApps: List<InstalledAudioApp>,
+    isScanningApps: Boolean,
+    preferredLaunchLabel: String?,
     lspStatus: LspConnectionStatus,
     snifferStatus: SnifferStatus,
     selectedPreset: SineTestPreset,
@@ -122,8 +147,13 @@ fun RootDacDashboardScreen(
     onSelectLanguagePref: (LanguagePref) -> Unit,
     onRefreshDevices: () -> Unit,
     onSelectEngineMode: (RootCaptureEngineMode) -> Unit,
-    onOpenAppleMusic: () -> Unit,
+    onSelectCaptureScopeMode: (CaptureScopeMode) -> Unit,
+    onSelectTargetApp: (InstalledAudioApp) -> Unit,
+    onRefreshInstalledApps: () -> Unit,
+    onOpenPreferredPlayer: () -> Unit,
     onRequestBatteryOptExemption: () -> Unit,
+    onAcceptXringHubDisclaimer: () -> Unit,
+    onUnlockXringDirectForTesting: () -> Unit,
     onConnectDevice: (DiscoveredUsbAudioDevice) -> Unit,
     onDisconnect: () -> Unit,
     onStartRootBridge: () -> Unit,
@@ -140,6 +170,17 @@ fun RootDacDashboardScreen(
     onCopyReport: (String) -> Unit
 ) {
     var activeTab by remember { mutableIntStateOf(0) }
+    var showAppPickerDialog by remember { mutableStateOf(false) }
+    var showXringDirectUnlockDialog by remember { mutableStateOf(false) }
+    var pendingHubAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+
+    fun runWithXringHubDisclaimer(action: () -> Unit) {
+        if (xringHubDisclaimerActive && !xringHubDisclaimerAccepted) {
+            pendingHubAction = action
+        } else {
+            action()
+        }
+    }
 
     Box(
         modifier = Modifier
@@ -155,6 +196,9 @@ fun RootDacDashboardScreen(
             item {
                 HeaderSection(
                     s = strings,
+                    socProfile = socProfile,
+                    remoteSubmixProfile = remoteSubmixProfile,
+                    snifferStatus = snifferStatus,
                     isRootGranted = isRootGranted,
                     connectionState = connectionState,
                     bridgeState = bridgeState,
@@ -166,6 +210,16 @@ fun RootDacDashboardScreen(
             if (isRootGranted == false) {
                 item {
                     NoRootAlertBanner(s = strings)
+                }
+            }
+
+            if (xringDirectOverrideActive) {
+                item {
+                    XringDirectOverrideBanner(s = strings)
+                }
+            } else if (xringHubDisclaimerActive) {
+                item {
+                    XringHubDisclaimerBanner(s = strings)
                 }
             }
 
@@ -185,7 +239,8 @@ fun RootDacDashboardScreen(
                     connectionState = connectionState,
                     bridgeActive = bridgeState.active,
                     onRefreshDevices = onRefreshDevices,
-                    onConnectDevice = onConnectDevice,
+                    onConnectDevice = { dev -> runWithXringHubDisclaimer { onConnectDevice(dev) } },
+                    onRequestXringDirectUnlock = { showXringDirectUnlockDialog = true },
                     onDisconnect = onDisconnect
                 )
             }
@@ -195,14 +250,44 @@ fun RootDacDashboardScreen(
                     s = strings,
                     devices = devices,
                     connectionState = connectionState,
+                    remoteSubmixProfile = remoteSubmixProfile,
                     telemetry = telemetry,
                     bridgeState = bridgeState,
                     engineMode = engineMode,
+                    captureScopeMode = captureScopeMode,
+                    selectedApp = selectedApp,
+                    trackedPlayer = trackedPlayer,
+                    preferredLaunchLabel = preferredLaunchLabel,
                     lspStatus = lspStatus,
                     onSelectEngineMode = onSelectEngineMode,
-                    onStartBridge = onStartRootBridge,
+                    onSelectCaptureScopeMode = { nextScope ->
+                        onSelectCaptureScopeMode(nextScope)
+                        if (nextScope == CaptureScopeMode.SINGLE_APP && selectedApp == null) {
+                            if (installedApps.isEmpty()) onRefreshInstalledApps()
+                            showAppPickerDialog = true
+                        }
+                    },
+                    onOpenAppPicker = {
+                        if (installedApps.isEmpty()) onRefreshInstalledApps()
+                        showAppPickerDialog = true
+                    },
+                    onStartBridge = {
+                        if (captureScopeMode == CaptureScopeMode.SINGLE_APP && selectedApp == null) {
+                            if (installedApps.isEmpty()) onRefreshInstalledApps()
+                            showAppPickerDialog = true
+                        } else {
+                            runWithXringHubDisclaimer(onStartRootBridge)
+                        }
+                    },
                     onStopBridge = onStopRootBridge,
-                    onOpenAppleMusic = onOpenAppleMusic
+                    onOpenPlayerOrPicker = {
+                        if (!preferredLaunchLabel.isNullOrBlank()) {
+                            onOpenPreferredPlayer()
+                        } else {
+                            if (installedApps.isEmpty()) onRefreshInstalledApps()
+                            showAppPickerDialog = true
+                        }
+                    }
                 )
             }
 
@@ -224,6 +309,8 @@ fun RootDacDashboardScreen(
                 WorkbenchCard(
                     s = strings,
                     languagePref = languagePref,
+                    socProfile = socProfile,
+                    remoteSubmixProfile = remoteSubmixProfile,
                     onSelectLanguagePref = onSelectLanguagePref,
                     activeTab = activeTab,
                     onSelectTab = { activeTab = it },
@@ -235,18 +322,60 @@ fun RootDacDashboardScreen(
                     onCopyLogs = onCopyLogs,
                     onDumpSnapshot = onDumpSnifferSnapshot,
                     onClearLogs = onClearLogs,
-                    onToggleSineTest = onToggleSineTest,
-                    onSelectSinePreset = onSelectSinePreset,
+                    onToggleSineTest = { runWithXringHubDisclaimer(onToggleSineTest) },
+                    onSelectSinePreset = { preset -> runWithXringHubDisclaimer { onSelectSinePreset(preset) } },
                     onCopyReport = onCopyReport
                 )
             }
         }
+    }
+
+    if (showAppPickerDialog) {
+        AppPickerDialog(
+            s = strings,
+            installedApps = installedApps,
+            selectedPackageName = selectedApp?.packageName,
+            isScanning = isScanningApps,
+            onRefresh = onRefreshInstalledApps,
+            onSelectApp = { app ->
+                onSelectTargetApp(app)
+                showAppPickerDialog = false
+            },
+            onDismiss = { showAppPickerDialog = false }
+        )
+    }
+
+    val pendingAction = pendingHubAction
+    if (pendingAction != null) {
+        XringHubDisclaimerDialog(
+            s = strings,
+            onDismiss = { pendingHubAction = null },
+            onAccept = {
+                pendingHubAction = null
+                onAcceptXringHubDisclaimer()
+                pendingAction()
+            }
+        )
+    }
+
+    if (showXringDirectUnlockDialog) {
+        XringDirectUnlockDialog(
+            s = strings,
+            onDismiss = { showXringDirectUnlockDialog = false },
+            onConfirmUnlock = {
+                showXringDirectUnlockDialog = false
+                onUnlockXringDirectForTesting()
+            }
+        )
     }
 }
 
 @Composable
 private fun HeaderSection(
     s: RootDacStrings,
+    socProfile: SocCompatibilityProfile,
+    remoteSubmixProfile: RemoteSubmixProfile?,
+    snifferStatus: SnifferStatus,
     isRootGranted: Boolean?,
     connectionState: DacConnectionState,
     bridgeState: RootLoopbackBridgeState,
@@ -256,6 +385,8 @@ private fun HeaderSection(
     val (badgeText, badgeDot, badgeBg, badgeBorder) = when {
         isRootGranted == false ->
             Quad(s.badgeNoRoot, CoralDanger, CoralDimBg, CoralBorder)
+        connectionState is DacConnectionState.BlockedBySoc ->
+            Quad(s.badgeBlocked, CoralDanger, CoralDimBg, CoralBorder)
         bridgeState.active && telemetry.streaming ->
             Quad(s.badgeStreaming, EmeraldLive, EmeraldDimBg, EmeraldBorder)
         bridgeState.active ->
@@ -272,7 +403,7 @@ private fun HeaderSection(
         modifier = Modifier
             .fillMaxWidth()
             .padding(vertical = 2.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp)
+        verticalArrangement = Arrangement.spacedBy(5.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -343,6 +474,63 @@ private fun HeaderSection(
             lineHeight = 16.sp,
             style = TightTextStyle
         )
+
+        // Compact Universal SoC + RT Kernel / r_submix Capability Pill Row
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(TileBg)
+                    .border(1.dp, CardBorder, RoundedCornerShape(8.dp))
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+            ) {
+                Text(
+                    text = socProfile.headerBadge(s.isZh),
+                    color = CyanPrimary,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    style = TightTextStyle
+                )
+            }
+
+            if (snifferStatus.isoSchedFifoActive) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(EmeraldDimBg)
+                        .border(1.dp, EmeraldBorder, RoundedCornerShape(8.dp))
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                ) {
+                    Text(
+                        text = s.schedFifoPill,
+                        color = EmeraldLive,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        style = TightTextStyle
+                    )
+                }
+            } else if (remoteSubmixProfile != null && remoteSubmixProfile.maxRate > 48000) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(EmeraldDimBg)
+                        .border(1.dp, EmeraldBorder, RoundedCornerShape(8.dp))
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                ) {
+                    Text(
+                        text = s.submixHiResBadge(remoteSubmixProfile.maxRate),
+                        color = EmeraldLive,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        style = TightTextStyle
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -363,6 +551,273 @@ private fun NoRootAlertBanner(s: RootDacStrings) {
             lineHeight = 17.sp,
             style = TightTextStyle
         )
+    }
+}
+
+@Composable
+private fun XringDirectOverrideBanner(s: RootDacStrings) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(CoralDimBg)
+            .border(1.5.dp, CoralDanger, RoundedCornerShape(14.dp))
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Text(
+            text = s.xringDirectBannerTitle,
+            color = CoralDanger,
+            fontSize = 12.5.sp,
+            fontWeight = FontWeight.Bold,
+            lineHeight = 17.sp,
+            style = TightTextStyle
+        )
+        Text(
+            text = s.xringDirectBannerBody,
+            color = TextPrimary,
+            fontSize = 11.sp,
+            lineHeight = 16.sp,
+            style = TightTextStyle
+        )
+    }
+}
+
+@Composable
+private fun XringDirectUnlockDialog(
+    s: RootDacStrings,
+    onDismiss: () -> Unit,
+    onConfirmUnlock: () -> Unit
+) {
+    var riskChecked by remember { mutableStateOf(false) }
+    var countdownSec by remember { mutableIntStateOf(3) }
+
+    LaunchedEffect(Unit) {
+        while (countdownSec > 0) {
+            delay(1000L)
+            countdownSec -= 1
+        }
+    }
+
+    val canConfirm = riskChecked && countdownSec == 0
+    val confirmLabel = when {
+        countdownSec > 0 -> s.xringDirectDialogWaitBtn(countdownSec)
+        !riskChecked -> s.xringDirectDialogCheckFirstBtn
+        else -> s.xringDirectDialogConfirmBtn
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth(0.93f)
+                .clip(RoundedCornerShape(18.dp))
+                .background(CardBg)
+                .border(1.5.dp, CoralDanger, RoundedCornerShape(18.dp))
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(CoralDimBg)
+                    .border(1.dp, CoralBorder, RoundedCornerShape(10.dp))
+                    .padding(horizontal = 12.dp, vertical = 8.dp)
+            ) {
+                Text(
+                    text = s.xringDirectDialogTitle,
+                    color = CoralDanger,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                    lineHeight = 20.sp,
+                    style = TightTextStyle
+                )
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(TileBg)
+                    .border(1.dp, CoralBorder.copy(alpha = 0.75f), RoundedCornerShape(12.dp))
+                    .padding(12.dp)
+            ) {
+                Text(
+                    text = s.xringDirectDialogBody,
+                    color = TextPrimary,
+                    fontSize = 12.sp,
+                    lineHeight = 18.sp,
+                    style = TightTextStyle
+                )
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(if (riskChecked) CoralDimBg else TileBg)
+                    .border(
+                        width = 1.dp,
+                        color = if (riskChecked) CoralDanger else CoralBorder,
+                        shape = RoundedCornerShape(12.dp)
+                    )
+                    .clickable { riskChecked = !riskChecked }
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(20.dp)
+                        .clip(RoundedCornerShape(5.dp))
+                        .background(if (riskChecked) CoralDanger else BgObsidian)
+                        .border(
+                            width = 1.5.dp,
+                            color = if (riskChecked) CoralDanger else TextMuted,
+                            shape = RoundedCornerShape(5.dp)
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (riskChecked) {
+                        Text(
+                            text = "✓",
+                            color = BgObsidian,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            style = TightTextStyle
+                        )
+                    }
+                }
+                Text(
+                    text = s.xringDirectDialogCheckbox,
+                    color = if (riskChecked) TextPrimary else TextSecondary,
+                    fontSize = 11.5.sp,
+                    fontWeight = if (riskChecked) FontWeight.SemiBold else FontWeight.Normal,
+                    lineHeight = 16.sp,
+                    style = TightTextStyle,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                UniformButton(
+                    text = s.xringHubDialogCancel,
+                    onClick = onDismiss,
+                    height = 42.dp,
+                    style = BtnStyle.Ghost,
+                    modifier = Modifier.weight(0.75f)
+                )
+                UniformButton(
+                    text = confirmLabel,
+                    onClick = onConfirmUnlock,
+                    enabled = canConfirm,
+                    height = 42.dp,
+                    style = BtnStyle.Danger,
+                    modifier = Modifier.weight(1.45f)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun XringHubDisclaimerBanner(s: RootDacStrings) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(AmberDimBg)
+            .border(1.dp, AmberBorder, RoundedCornerShape(14.dp))
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Text(
+            text = s.xringHubBannerTitle,
+            color = AmberWarn,
+            fontSize = 12.5.sp,
+            fontWeight = FontWeight.Bold,
+            lineHeight = 17.sp,
+            style = TightTextStyle
+        )
+        Text(
+            text = s.xringHubBannerBody,
+            color = TextSecondary,
+            fontSize = 11.sp,
+            lineHeight = 16.sp,
+            style = TightTextStyle
+        )
+    }
+}
+
+@Composable
+private fun XringHubDisclaimerDialog(
+    s: RootDacStrings,
+    onDismiss: () -> Unit,
+    onAccept: () -> Unit
+) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth(0.92f)
+                .clip(RoundedCornerShape(18.dp))
+                .background(CardBg)
+                .border(1.dp, AmberBorder, RoundedCornerShape(18.dp))
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(
+                text = s.xringHubDialogTitle,
+                color = AmberWarn,
+                fontSize = 15.5.sp,
+                fontWeight = FontWeight.Bold,
+                lineHeight = 20.sp,
+                style = TightTextStyle
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(TileBg)
+                    .border(1.dp, TileBorder, RoundedCornerShape(12.dp))
+                    .padding(12.dp)
+            ) {
+                Text(
+                    text = s.xringHubDialogBody,
+                    color = TextPrimary,
+                    fontSize = 12.sp,
+                    lineHeight = 18.sp,
+                    style = TightTextStyle
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                UniformButton(
+                    text = s.xringHubDialogCancel,
+                    onClick = onDismiss,
+                    height = 40.dp,
+                    style = BtnStyle.Ghost,
+                    modifier = Modifier.weight(0.85f)
+                )
+                UniformButton(
+                    text = s.xringHubDialogAccept,
+                    onClick = onAccept,
+                    height = 40.dp,
+                    style = BtnStyle.Warning,
+                    modifier = Modifier.weight(1.4f)
+                )
+            }
+        }
     }
 }
 
@@ -419,6 +874,7 @@ private fun UsbHardwareCard(
     bridgeActive: Boolean,
     onRefreshDevices: () -> Unit,
     onConnectDevice: (DiscoveredUsbAudioDevice) -> Unit,
+    onRequestXringDirectUnlock: () -> Unit,
     onDisconnect: () -> Unit
 ) {
     SectionCard {
@@ -431,11 +887,13 @@ private fun UsbHardwareCard(
             val subTag = when (connectionState) {
                 is DacConnectionState.Connected ->
                     "${connectionState.profile.uacVersion} · ${connectionState.profile.vidPidHex}"
+                is DacConnectionState.BlockedBySoc ->
+                    "${s.xringBlockedTag} · ${connectionState.vidPid}"
                 else -> s.usbFoundCount(devices.size)
             }
             Text(
                 text = subTag,
-                color = TextSecondary,
+                color = if (connectionState is DacConnectionState.BlockedBySoc) CoralDanger else TextSecondary,
                 fontSize = 11.sp,
                 fontFamily = FontFamily.Monospace,
                 style = TightTextStyle
@@ -445,6 +903,68 @@ private fun UsbHardwareCard(
         Spacer(modifier = Modifier.height(10.dp))
 
         when (connectionState) {
+            is DacConnectionState.BlockedBySoc -> {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(CoralDimBg)
+                        .border(1.dp, CoralBorder, RoundedCornerShape(12.dp))
+                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                        Text(
+                            text = s.xringBlockedTitle,
+                            color = CoralDanger,
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            lineHeight = 18.sp,
+                            style = TightTextStyle
+                        )
+                        Text(
+                            text = "${connectionState.displayName} (${connectionState.vidPid}) · ${connectionState.topologyDetail}",
+                            color = TextPrimary,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            lineHeight = 15.sp,
+                            style = TightTextStyle
+                        )
+                        Text(
+                            text = if (connectionState.circuitBreakerTripped) {
+                                s.xringBlockedBreakerBody
+                            } else {
+                                s.xringBlockedBody
+                            },
+                            color = TextSecondary,
+                            fontSize = 11.5.sp,
+                            lineHeight = 16.5.sp,
+                            style = TightTextStyle
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    UniformButton(
+                        text = s.btnScanUsb,
+                        onClick = onRefreshDevices,
+                        height = 38.dp,
+                        style = BtnStyle.Secondary,
+                        modifier = Modifier.weight(0.9f)
+                    )
+                    UniformButton(
+                        text = s.btnXringHighRiskUnlock,
+                        onClick = onRequestXringDirectUnlock,
+                        enabled = true,
+                        height = 38.dp,
+                        style = BtnStyle.Danger,
+                        modifier = Modifier.weight(1.3f)
+                    )
+                }
+            }
+
             is DacConnectionState.Connected -> {
                 val p = connectionState.profile
                 val maxRateKhz = "%.1f".format((p.allSupportedSampleRates.maxOrNull() ?: 192000) / 1000.0)
@@ -555,12 +1075,19 @@ private fun UsbHardwareCard(
                         style = BtnStyle.Secondary,
                         modifier = Modifier.weight(1f)
                     )
+                    val isBlockedFirst = firstDev?.isBlockedDirectXring == true
                     UniformButton(
-                        text = s.btnClaimDac,
-                        onClick = { firstDev?.let(onConnectDevice) },
+                        text = if (isBlockedFirst) s.btnXringHighRiskUnlock else s.btnClaimDac,
+                        onClick = {
+                            if (isBlockedFirst) {
+                                onRequestXringDirectUnlock()
+                            } else {
+                                firstDev?.let(onConnectDevice)
+                            }
+                        },
                         enabled = firstDev != null,
                         height = 38.dp,
-                        style = BtnStyle.Primary,
+                        style = if (isBlockedFirst) BtnStyle.Danger else BtnStyle.Primary,
                         modifier = Modifier.weight(1f)
                     )
                 }
@@ -574,14 +1101,21 @@ private fun RootSourceBridgeCard(
     s: RootDacStrings,
     devices: List<DiscoveredUsbAudioDevice>,
     connectionState: DacConnectionState,
+    remoteSubmixProfile: RemoteSubmixProfile?,
     telemetry: StreamTelemetry,
     bridgeState: RootLoopbackBridgeState,
     engineMode: RootCaptureEngineMode,
+    captureScopeMode: CaptureScopeMode,
+    selectedApp: InstalledAudioApp?,
+    trackedPlayer: ResolvedUidApp?,
+    preferredLaunchLabel: String?,
     lspStatus: LspConnectionStatus,
     onSelectEngineMode: (RootCaptureEngineMode) -> Unit,
+    onSelectCaptureScopeMode: (CaptureScopeMode) -> Unit,
+    onOpenAppPicker: () -> Unit,
     onStartBridge: () -> Unit,
     onStopBridge: () -> Unit,
-    onOpenAppleMusic: () -> Unit
+    onOpenPlayerOrPicker: () -> Unit
 ) {
     SectionCard {
         Row(
@@ -601,7 +1135,33 @@ private fun RootSourceBridgeCard(
 
         Spacer(modifier = Modifier.height(10.dp))
 
-        // Equal 2-way Engine Mode Segmented Bar
+        // 1. Capture Scope 2-Way Segmented Bar (Global Auto vs Single App Lock)
+        SegmentedRow(
+            options = listOf(s.scopeGlobalTab, s.scopeSingleTab),
+            selectedIndex = if (captureScopeMode == CaptureScopeMode.SINGLE_APP) 1 else 0,
+            onSelect = { idx ->
+                onSelectCaptureScopeMode(
+                    if (idx == 1) CaptureScopeMode.SINGLE_APP else CaptureScopeMode.GLOBAL_MEDIA
+                )
+            },
+            height = 36.dp
+        )
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        // Active / Locked Player Telemetry & Picker Strip
+        PlayerScopeStrip(
+            s = s,
+            captureScopeMode = captureScopeMode,
+            selectedApp = selectedApp,
+            trackedPlayer = trackedPlayer,
+            bridgeState = bridgeState,
+            onOpenAppPicker = onOpenAppPicker
+        )
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        // 2. Equal 2-way Engine Mode Segmented Bar (LSPosed 192kHz Direct vs Root Loopback)
         SegmentedRow(
             options = listOf(s.segLspDirect, s.segRootLoopback),
             selectedIndex = if (engineMode == RootCaptureEngineMode.LSPOSED_DIRECT) 0 else 1,
@@ -617,6 +1177,15 @@ private fun RootSourceBridgeCard(
 
         // Engine / LSPosed Handshake Status Strip (Wrapping enabled -> zero ellipsis!)
         val isLspHandshaken = engineMode == RootCaptureEngineMode.LSPOSED_DIRECT && lspStatus.clientConnected
+        val connectedAppsLabel = when {
+            trackedPlayer != null && isLspHandshaken -> trackedPlayer.label
+            lspStatus.connectedPackages.isNotEmpty() -> lspStatus.connectedPackages.joinToString(", ") { pkg ->
+                pkg.substringAfterLast('.')
+            }
+            else -> "App"
+        }
+        val submixMaxHz = remoteSubmixProfile?.maxRate ?: 48000
+
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -653,7 +1222,7 @@ private fun RootSourceBridgeCard(
             ) {
                 val mainTitle = when {
                     isLspHandshaken ->
-                        s.lspHandshakenTitle(lspStatus.connectedPids.joinToString())
+                        s.lspHandshakenTitle(connectedAppsLabel, lspStatus.connectedPids.joinToString())
                     engineMode == RootCaptureEngineMode.LSPOSED_DIRECT && bridgeState.active ->
                         s.lspListeningTitle
                     engineMode == RootCaptureEngineMode.LSPOSED_DIRECT ->
@@ -666,7 +1235,7 @@ private fun RootSourceBridgeCard(
                 val subHint = when {
                     isLspHandshaken -> s.lspHandshakenSub
                     engineMode == RootCaptureEngineMode.LSPOSED_DIRECT -> s.lspSetupSub
-                    else -> s.rootLoopbackSub
+                    else -> s.rootLoopbackSub(submixMaxHz)
                 }
                 Text(
                     text = mainTitle,
@@ -755,10 +1324,11 @@ private fun RootSourceBridgeCard(
                 val dac = bridgeState.dacHardware
                 val srcKhz = formatKhz(src.sampleRate)
                 val dacKhz = formatKhz(dac.dacSampleRate)
+                val appPrefix = src.appLabel?.takeIf { it.isNotBlank() }?.let { "$it · " } ?: ""
                 if (bridgeState.submixRateCapped) {
-                    s.pathSummaryCapped(src.bitDepth, srcKhz, dac.shortFormatTag, dacKhz)
+                    s.pathSummaryCapped(appPrefix, src.bitDepth, srcKhz, dac.shortFormatTag, dacKhz)
                 } else {
-                    s.pathSummaryBitPerfect(src.bitDepth, srcKhz, dac.shortFormatTag, dacKhz)
+                    s.pathSummaryBitPerfect(appPrefix, src.bitDepth, srcKhz, dac.shortFormatTag, dacKhz)
                 }
             }
             bridgeState.active -> s.statusWaitingPlay
@@ -774,7 +1344,8 @@ private fun RootSourceBridgeCard(
         Spacer(modifier = Modifier.height(12.dp))
 
         // Primary Equal-Height 2-Button Action Row (46.dp)
-        val canStart = connectionState is DacConnectionState.Connected || devices.isNotEmpty()
+        val canStart = connectionState is DacConnectionState.Connected ||
+            devices.any { !it.isBlockedDirectXring }
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -798,13 +1369,449 @@ private fun RootSourceBridgeCard(
                 )
             }
 
+            val launchBtnLabel = if (!preferredLaunchLabel.isNullOrBlank()) {
+                s.btnOpenPlayerNamed(preferredLaunchLabel)
+            } else {
+                s.btnOpenPlayerDefault
+            }
             UniformButton(
-                text = s.btnOpenAppleMusic,
-                onClick = onOpenAppleMusic,
+                text = launchBtnLabel,
+                onClick = onOpenPlayerOrPicker,
                 height = 46.dp,
                 style = BtnStyle.Secondary,
                 modifier = Modifier.weight(1f)
             )
+        }
+    }
+}
+
+@Composable
+private fun PlayerScopeStrip(
+    s: RootDacStrings,
+    captureScopeMode: CaptureScopeMode,
+    selectedApp: InstalledAudioApp?,
+    trackedPlayer: ResolvedUidApp?,
+    bridgeState: RootLoopbackBridgeState,
+    onOpenAppPicker: () -> Unit
+) {
+    if (captureScopeMode == CaptureScopeMode.SINGLE_APP) {
+        val borderColor = if (selectedApp != null) CyanBorder.copy(alpha = 0.7f) else AmberBorder
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(TileBg)
+                .border(1.dp, borderColor, RoundedCornerShape(12.dp))
+                .clickable(onClick = onOpenAppPicker)
+                .padding(horizontal = 10.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            AppIconBadge(icon = selectedApp?.icon, fallbackText = selectedApp?.label?.take(1) ?: "?")
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                if (selectedApp != null) {
+                    Text(
+                        text = selectedApp.label,
+                        color = TextPrimary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        lineHeight = 17.sp,
+                        style = TightTextStyle
+                    )
+                    Text(
+                        text = s.scopeSingleLockedSub(selectedApp.packageName, selectedApp.uid),
+                        color = TextSecondary,
+                        fontSize = 10.5.sp,
+                        lineHeight = 14.sp,
+                        style = TightTextStyle
+                    )
+                } else {
+                    Text(
+                        text = s.scopeSingleUnsetTitle,
+                        color = AmberWarn,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        lineHeight = 16.sp,
+                        style = TightTextStyle
+                    )
+                    Text(
+                        text = s.scopeSingleUnsetSub,
+                        color = TextSecondary,
+                        fontSize = 11.sp,
+                        lineHeight = 15.sp,
+                        style = TightTextStyle
+                    )
+                }
+            }
+            UniformButton(
+                text = if (selectedApp != null) s.btnChangeApp else s.btnPickApp,
+                onClick = onOpenAppPicker,
+                height = 32.dp,
+                style = if (selectedApp != null) BtnStyle.Secondary else BtnStyle.Primary,
+                modifier = Modifier.width(78.dp)
+            )
+        }
+    } else {
+        val activeTracked = trackedPlayer
+        val liveRateText = when {
+            bridgeState.active && bridgeState.sourceSpec != null && bridgeState.dacHardware != null -> {
+                val src = formatKhz(bridgeState.sourceSpec.sampleRate)
+                val dac = formatKhz(bridgeState.dacHardware.dacSampleRate)
+                if (bridgeState.sourceSpec.sampleRate != bridgeState.dacHardware.dacSampleRate) {
+                    "$src -> $dac"
+                } else {
+                    dac
+                }
+            }
+            else -> bridgeState.sourceSpec?.sampleRate?.takeIf { it > 0 }?.let { formatKhz(it) }
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(TileBg)
+                .border(
+                    1.dp,
+                    if (activeTracked != null && bridgeState.active) EmeraldBorder.copy(alpha = 0.65f) else TileBorder,
+                    RoundedCornerShape(12.dp)
+                )
+                .padding(horizontal = 10.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            if (activeTracked != null) {
+                AppIconBadge(icon = activeTracked.icon, fallbackText = activeTracked.label.take(1))
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = s.scopeTrackingTitle(activeTracked.label, liveRateText),
+                        color = EmeraldLive,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        lineHeight = 16.sp,
+                        style = TightTextStyle
+                    )
+                    Text(
+                        text = s.scopeTrackingSub(activeTracked.packageName),
+                        color = TextSecondary,
+                        fontSize = 10.5.sp,
+                        lineHeight = 14.sp,
+                        style = TightTextStyle
+                    )
+                }
+            } else {
+                Box(
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(CyanDimBg)
+                        .border(1.dp, CyanBorder.copy(alpha = 0.6f), RoundedCornerShape(8.dp)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "ALL",
+                        color = CyanPrimary,
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        style = TightTextStyle
+                    )
+                }
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = s.scopeGlobalIdleTitle,
+                        color = TextPrimary,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        lineHeight = 16.sp,
+                        style = TightTextStyle
+                    )
+                    Text(
+                        text = s.scopeGlobalIdleSub,
+                        color = TextSecondary,
+                        fontSize = 10.5.sp,
+                        lineHeight = 14.5.sp,
+                        style = TightTextStyle
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AppIconBadge(
+    icon: ImageBitmap?,
+    fallbackText: String,
+    size: Dp = 32.dp
+) {
+    if (icon != null) {
+        Image(
+            bitmap = icon,
+            contentDescription = null,
+            modifier = Modifier
+                .size(size)
+                .clip(RoundedCornerShape(8.dp))
+        )
+    } else {
+        Box(
+            modifier = Modifier
+                .size(size)
+                .clip(RoundedCornerShape(8.dp))
+                .background(CyanDimBg)
+                .border(1.dp, CyanBorder.copy(alpha = 0.5f), RoundedCornerShape(8.dp)),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = fallbackText.uppercase(),
+                color = CyanPrimary,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                style = TightTextStyle
+            )
+        }
+    }
+}
+
+@Composable
+private fun AppPickerDialog(
+    s: RootDacStrings,
+    installedApps: List<InstalledAudioApp>,
+    selectedPackageName: String?,
+    isScanning: Boolean,
+    onRefresh: () -> Unit,
+    onSelectApp: (InstalledAudioApp) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var query by remember { mutableStateOf("") }
+
+    val filtered = remember(installedApps, query) {
+        val q = query.trim().lowercase()
+        if (q.isEmpty()) installedApps
+        else installedApps.filter { app ->
+            app.label.lowercase().contains(q) || app.packageName.lowercase().contains(q)
+        }
+    }
+    val audioApps = remember(filtered) { filtered.filter { it.isRecommendedAudio } }
+    val otherApps = remember(filtered) { filtered.filter { !it.isRecommendedAudio } }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth(0.92f)
+                .heightIn(min = 320.dp, max = 600.dp)
+                .clip(RoundedCornerShape(18.dp))
+                .background(CardBg)
+                .border(1.dp, CardBorder, RoundedCornerShape(18.dp))
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = s.pickerTitle,
+                    color = TextPrimary,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                    style = TightTextStyle,
+                    modifier = Modifier.weight(1f)
+                )
+                UniformButton(
+                    text = s.btnRefresh,
+                    onClick = onRefresh,
+                    enabled = !isScanning,
+                    height = 30.dp,
+                    style = BtnStyle.Ghost,
+                    modifier = Modifier.width(64.dp)
+                )
+                UniformButton(
+                    text = s.pickerClose,
+                    onClick = onDismiss,
+                    height = 30.dp,
+                    style = BtnStyle.Secondary,
+                    modifier = Modifier.width(64.dp)
+                )
+            }
+
+            // Search box (searches by app name OR package name)
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(TileBg)
+                    .border(1.dp, CyanBorder.copy(alpha = 0.6f), RoundedCornerShape(10.dp))
+                    .padding(horizontal = 12.dp, vertical = 10.dp)
+            ) {
+                if (query.isEmpty()) {
+                    Text(
+                        text = s.pickerSearchHint,
+                        color = TextMuted,
+                        fontSize = 12.sp,
+                        style = TightTextStyle
+                    )
+                }
+                BasicTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    singleLine = true,
+                    cursorBrush = SolidColor(CyanPrimary),
+                    textStyle = TextStyle(
+                        color = TextPrimary,
+                        fontSize = 13.sp,
+                        platformStyle = PlatformTextStyle(includeFontPadding = false)
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(TileBg)
+                    .border(1.dp, TileBorder, RoundedCornerShape(12.dp))
+                    .padding(6.dp)
+            ) {
+                when {
+                    isScanning && installedApps.isEmpty() -> {
+                        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            Text(s.pickerScanning, color = TextSecondary, fontSize = 12.5.sp, style = TightTextStyle)
+                        }
+                    }
+                    filtered.isEmpty() -> {
+                        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            Text(s.pickerEmpty, color = TextMuted, fontSize = 12.5.sp, style = TightTextStyle)
+                        }
+                    }
+                    else -> {
+                        LazyColumn(
+                            modifier = Modifier.fillMaxSize(),
+                            verticalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            if (audioApps.isNotEmpty()) {
+                                item(key = "hdr_audio") {
+                                    Text(
+                                        text = s.pickerSectionAudio(audioApps.size),
+                                        color = CyanPrimary,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        style = TightTextStyle,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
+                                    )
+                                }
+                                items(audioApps, key = { "a_${it.packageName}" }) { app ->
+                                    AppPickerRow(
+                                        app = app,
+                                        selected = app.packageName == selectedPackageName,
+                                        selectedBadge = s.pickerSelectedBadge,
+                                        onClick = { onSelectApp(app) }
+                                    )
+                                }
+                            }
+                            if (otherApps.isNotEmpty()) {
+                                item(key = "hdr_other") {
+                                    Text(
+                                        text = s.pickerSectionAll(otherApps.size),
+                                        color = TextMuted,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        style = TightTextStyle,
+                                        modifier = Modifier.padding(
+                                            start = 6.dp,
+                                            end = 6.dp,
+                                            top = if (audioApps.isNotEmpty()) 8.dp else 4.dp,
+                                            bottom = 4.dp
+                                        )
+                                    )
+                                }
+                                items(otherApps, key = { "o_${it.packageName}" }) { app ->
+                                    AppPickerRow(
+                                        app = app,
+                                        selected = app.packageName == selectedPackageName,
+                                        selectedBadge = s.pickerSelectedBadge,
+                                        onClick = { onSelectApp(app) }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AppPickerRow(
+    app: InstalledAudioApp,
+    selected: Boolean,
+    selectedBadge: String,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (selected) CyanDimBg else CardBg)
+            .border(1.dp, if (selected) CyanBorder else TileBorder, RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        AppIconBadge(icon = app.icon, fallbackText = app.label.take(1), size = 34.dp)
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text = app.label,
+                color = if (selected) CyanPrimary else TextPrimary,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                lineHeight = 17.sp,
+                style = TightTextStyle
+            )
+            Text(
+                text = app.packageName,
+                color = TextMuted,
+                fontSize = 10.5.sp,
+                lineHeight = 14.sp,
+                fontFamily = FontFamily.Monospace,
+                style = TightTextStyle
+            )
+        }
+        if (selected) {
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(EmeraldDimBg)
+                    .border(1.dp, EmeraldBorder, RoundedCornerShape(6.dp))
+                    .padding(horizontal = 7.dp, vertical = 3.dp)
+            ) {
+                Text(
+                    text = selectedBadge,
+                    color = EmeraldLive,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    style = TightTextStyle
+                )
+            }
         }
     }
 }
@@ -975,8 +1982,12 @@ private fun GainAndBufferCard(
                 style = TightTextStyle
             )
             Text(
-                text = s.spscTargetHint(bufferDurationMs),
-                color = TextMuted,
+                text = if (bufferDurationMs <= 85) {
+                    s.spscLowLatencyHint(bufferDurationMs)
+                } else {
+                    s.spscTargetHint(bufferDurationMs)
+                },
+                color = if (bufferDurationMs <= 85) EmeraldLive else TextMuted,
                 fontSize = 11.sp,
                 fontFamily = FontFamily.Monospace,
                 style = TightTextStyle
@@ -1003,6 +2014,8 @@ private fun GainAndBufferCard(
 private fun WorkbenchCard(
     s: RootDacStrings,
     languagePref: LanguagePref,
+    socProfile: SocCompatibilityProfile,
+    remoteSubmixProfile: RemoteSubmixProfile?,
     onSelectLanguagePref: (LanguagePref) -> Unit,
     activeTab: Int,
     onSelectTab: (Int) -> Unit,
@@ -1167,6 +2180,53 @@ private fun WorkbenchCard(
                     },
                     height = 36.dp
                 )
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                // Detected SoC & Audio HAL Strategy Box
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(TileBg)
+                        .border(1.dp, TileBorder, RoundedCornerShape(10.dp))
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        text = s.socCardLabel,
+                        color = TextMuted,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        style = TightTextStyle
+                    )
+                    Text(
+                        text = "${socProfile.deviceModel} · ${socProfile.socDisplayName} (${socProfile.rawBoardPlatform})",
+                        color = CyanPrimary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        lineHeight = 16.sp,
+                        style = TightTextStyle
+                    )
+                    Text(
+                        text = socProfile.strategyDescription(s.isZh),
+                        color = TextSecondary,
+                        fontSize = 11.sp,
+                        lineHeight = 15.sp,
+                        style = TightTextStyle
+                    )
+                    Text(
+                        text = if (remoteSubmixProfile != null) {
+                            s.socSubmixLine(remoteSubmixProfile.rawSummary)
+                        } else {
+                            s.socSubmixDefault
+                        },
+                        color = TextMuted,
+                        fontSize = 10.5.sp,
+                        lineHeight = 14.5.sp,
+                        style = TightTextStyle
+                    )
+                }
 
                 Spacer(modifier = Modifier.height(12.dp))
 

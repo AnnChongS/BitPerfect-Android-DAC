@@ -32,27 +32,32 @@ public:
     UsbDacEngine(const UsbDacEngine&) = delete;
     UsbDacEngine& operator=(const UsbDacEngine&) = delete;
 
-    // Wraps Android UsbDeviceConnection fd, performs clean two-stage IF#2 -> IF#0 takeover
-    // (skipping IF#1 Mic so ADC ClockSource #27 is undisturbed), parses UAC1/UAC2 descriptors,
-    // and initializes hardware volume to initialVolumeDb.
+    // Configure crash-proof fsync() USB syscall trace file path for SoC diagnostics
+    void setTraceFilePath(const std::string& path);
+
+    // Wraps Android UsbDeviceConnection fd, executes platform-safe USB claim:
+    //  - Qualcomm: two-stage (IF#2 -> 4ms silent ISO warmup -> IF#0, skipping IF#1)
+    //  - Non-Qualcomm (XRING / Exynos / MediaTek / Tensor): standard offload-safe order
+    //    (IF#0 detach first -> 50ms settle -> claim IF#0 & IF#2, ZERO ISO warmup, ZERO clear_halt)
     bool openAndInspect(
         int fd,
         uint16_t fallbackVid,
         uint16_t fallbackPid,
         const std::string& fallbackName,
         double initialVolumeDb,
+        bool isQualcommPlatform,
         std::string& outReport,
         std::string& outProfileJson,
         std::string& outError
     );
 
-    void close(bool restoreUnityVolume = true, bool resetUsbPort = false);
+    void close(bool restoreUnityVolume = true);
 
-    // Built-in 440Hz reference sine wave at (sampleRate, preferredBitDepth)
+    // Phase 2: Start or hot-switch 440Hz reference sine wave at (sampleRate, preferredBitDepth)
     bool startSineTest(uint32_t sampleRate, int preferredBitDepth, std::string& outError);
 
-    // Prepare DAC for live LSPosed Direct / Root Loopback capture:
-    //   Stop URBs -> Clear SPSC -> Switch AltSetting & ClockSource (+verify) -> Arm 60% pre-fill gate
+    // Phase 3: Prepare DAC for live AudioPlaybackCapture bridge:
+    //   Stop URBs -> Clear SPSC -> Switch AltSetting & ClockSource (+verify) -> Arm 50% pre-fill gate
     bool prepareCaptureStream(
         uint32_t sampleRate,
         int preferredBitDepth,
@@ -61,27 +66,32 @@ public:
     );
 
     // Instant click-free buffer flush for pause / seek (keeps DAC AltSetting & ClockSource locked,
-    // drains in-flight URBs in ~4ms, resets SPSC ring buffer, and re-arms 60% pre-fill gate).
+    // drains in-flight URBs in ~4ms, resets SPSC ring buffer, and re-arms pre-fill gate).
     void flushCaptureBuffer();
 
-    // Enables generous SPSC burst headroom (up to +900ms inside 2MB ring buffer) when receiving
-    // ExoPlayer / Apple Music in-process AudioTrack startup bursts via LSPosed Direct mode.
+    // Enables generous SPSC burst headroom (up to +900ms inside 4MB ring buffer) when receiving
+    // in-process AudioTrack startup bursts via LSPosed Direct mode.
     void setDirectBurstMode(bool enabled) {
         directBurstMode_.store(enabled, std::memory_order_release);
     }
 
-    // Hot path (lock-free during active streaming):
-    //   Converts captured PCM -> DAC wire format (pure memcpy when wire formats match & drift == 0),
-    //   auto-launching 12 USB ISO URBs once pre-fill reaches 60% watermark.
+    // Lock-free 20ns SPSC fill duration query for smooth TCP flow control in LspDirectServer.
+    double getBufferedDurationMs() const;
+
+    // Phase 3 hot path (lock-free during streaming):
+    //   Accepts explicit frameCount (framesRead = bytesRead / srcFrameBytes) so Kotlin & C++
+    //   never mismatch byte vs frame units. Converts AudioRecord PCM -> DAC wire format with
+    //   NaN/Inf guard + [-1, 1] clamp + dual-clock drift servo, auto-launching 12 USB ISO URBs
+    //   once pre-fill reaches safe watermark.
     size_t pushCapturedPcmFrames(const uint8_t* data, size_t frameCount, CapturePcmFormat srcFmt);
 
     void stopStream();
 
-    // Hardware volume control (supports Master & Per-Channel FeatureUnit)
+    // Phase 2 & 4: Hardware volume control (supports Master & Per-Channel FeatureUnit)
     bool setHardwareVolumeDb(double db, std::string& outError);
     double getCurrentVolumeDb() const { return currentVolumeDb_.load(std::memory_order_relaxed); }
 
-    // Ring buffer duration control (100ms - 600ms, default 300ms)
+    // Ring buffer duration control (60ms low-latency rhythm-game mode - 600ms Hi-Fi mode)
     void setBufferDurationMs(int bufferMs);
     int getBufferDurationMs() const { return bufferDurationMs_.load(std::memory_order_relaxed); }
 
@@ -92,15 +102,24 @@ public:
     int getIsoThreadTid() const { return isoStreamer_.isoThreadTid(); }
 
     bool isOpen() const;
-    double getBufferedDurationMs() const;
     uac::DacDeviceProfile currentProfile() const;
     std::string getTelemetryJson() const;
 
 private:
+    void writeTrace(const std::string& step, bool truncate = false) const;
     bool initLibusbContext(std::string& outError);
     void claimAudioInterfacesLocked();
+    int controlTransferAcLocked(
+        uint8_t bmRequestType,
+        uint8_t bRequest,
+        uint16_t wValue,
+        uint16_t wIndex,
+        uint8_t* data,
+        uint16_t wLength,
+        unsigned int timeoutMs
+    );
     void stopStreamLocked();
-    void closeLocked(bool restoreUnityVolume = true, bool resetUsbPort = false);
+    void closeLocked(bool restoreUnityVolume = true);
 
     const uac::AudioStreamAltSetting* selectPlaybackAltLocked(
         uint32_t sampleRate,
@@ -140,6 +159,8 @@ private:
     std::vector<int> claimedInterfaces_;
     uac::DacDeviceProfile profile_;
     bool isOpen_ = false;
+    bool isQualcommPlatform_ = false;
+    std::string traceFilePath_;
 
     // Active audio streaming state
     uac::AudioStreamAltSetting activeAlt_{};
@@ -154,10 +175,10 @@ private:
     std::atomic<bool> sineRunning_{false};
     std::thread sineThread_;
 
-    // Live capture state (producer-thread hot path)
+    // Phase 3 live AudioPlaybackCapture state (producer-thread hot path)
     std::atomic<bool> captureArmed_{false};
     std::atomic<bool> capturePrefilling_{false};
-    std::atomic<bool> directBurstMode_{true};
+    std::atomic<bool> directBurstMode_{false};
     std::atomic<size_t> captureTargetBytes_{0};
     uac::PcmFormat captureDacFormat_ = uac::PcmFormat::Unknown;
     uint8_t captureDacChannels_ = 2;
@@ -172,7 +193,7 @@ private:
     uint32_t driftCooldownBlocks_{0};
     bool prevBlockHadAudio_{false};
 
-    std::atomic<int> bufferDurationMs_{300};
+    std::atomic<int> bufferDurationMs_{250};
     std::atomic<double> currentVolumeDb_{0.0};
 };
 

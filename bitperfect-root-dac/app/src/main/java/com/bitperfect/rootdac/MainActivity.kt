@@ -21,13 +21,13 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.Color
 import androidx.core.content.ContextCompat
 import com.bitperfect.rootdac.i18n.AppLanguageManager
 import com.bitperfect.rootdac.i18n.EnRootDacStrings
 import com.bitperfect.rootdac.i18n.ZhRootDacStrings
-import com.bitperfect.rootdac.root.AppleMusicSpecSniffer
 import com.bitperfect.rootdac.ui.RootDacDashboardScreen
 import com.bitperfect.rootdac.usb.RootDacManager
 import com.topjohnwu.superuser.Shell
@@ -83,11 +83,20 @@ class MainActivity : ComponentActivity() {
                 val isZh = AppLanguageManager.resolveIsChinese(languagePref)
                 val strings = if (isZh) ZhRootDacStrings else EnRootDacStrings
 
+                val remoteSubmixProfile by rootDacManager.remoteSubmixProfile.collectAsState()
                 val devices by rootDacManager.discoveredDevices.collectAsState()
                 val connectionState by rootDacManager.connectionState.collectAsState()
+                val xringHubDisclaimerActive by rootDacManager.xringHubDisclaimerActive.collectAsState()
+                val xringHubDisclaimerAccepted by rootDacManager.xringHubDisclaimerAccepted.collectAsState()
+                val xringDirectOverrideActive by rootDacManager.xringDirectOverrideActive.collectAsState()
                 val telemetry by rootDacManager.telemetry.collectAsState()
                 val bridgeState by rootDacManager.bridgeState.collectAsState()
                 val engineMode by rootDacManager.engineMode.collectAsState()
+                val captureScopeMode by rootDacManager.captureScopeMode.collectAsState()
+                val selectedApp by rootDacManager.selectedApp.collectAsState()
+                val trackedPlayer by rootDacManager.trackedPlayer.collectAsState()
+                val installedApps by rootDacManager.installedApps.collectAsState()
+                val isScanningApps by rootDacManager.isScanningApps.collectAsState()
                 val lspStatus by rootDacManager.lspStatus.collectAsState()
                 val snifferStatus by rootDacManager.snifferStatus.collectAsState()
                 val selectedPreset by rootDacManager.selectedPreset.collectAsState()
@@ -96,16 +105,37 @@ class MainActivity : ComponentActivity() {
                 val preferredBridgeBitDepth by rootDacManager.preferredBridgeBitDepth.collectAsState()
                 val logs by rootDacManager.logs.collectAsState()
 
+                val preferredLaunchLabel = remember(
+                    captureScopeMode,
+                    selectedApp,
+                    trackedPlayer,
+                    bridgeState,
+                    installedApps
+                ) {
+                    rootDacManager.resolvePreferredLaunchTarget()?.second
+                }
+
                 RootDacDashboardScreen(
                     strings = strings,
                     languagePref = languagePref,
+                    socProfile = rootDacManager.socProfile,
+                    remoteSubmixProfile = remoteSubmixProfile,
                     isRootGranted = isRootGranted,
                     isBatteryOptIgnored = isBatteryOptIgnored,
+                    xringHubDisclaimerActive = xringHubDisclaimerActive,
+                    xringHubDisclaimerAccepted = xringHubDisclaimerAccepted,
+                    xringDirectOverrideActive = xringDirectOverrideActive,
                     devices = devices,
                     connectionState = connectionState,
                     telemetry = telemetry,
                     bridgeState = bridgeState,
                     engineMode = engineMode,
+                    captureScopeMode = captureScopeMode,
+                    selectedApp = selectedApp,
+                    trackedPlayer = trackedPlayer,
+                    installedApps = installedApps,
+                    isScanningApps = isScanningApps,
+                    preferredLaunchLabel = preferredLaunchLabel,
                     lspStatus = lspStatus,
                     snifferStatus = snifferStatus,
                     selectedPreset = selectedPreset,
@@ -117,8 +147,13 @@ class MainActivity : ComponentActivity() {
                     onSelectLanguagePref = { pref -> AppLanguageManager.setLanguagePref(this, pref) },
                     onRefreshDevices = { rootDacManager.refreshDevices() },
                     onSelectEngineMode = { mode -> rootDacManager.setEngineMode(mode) },
-                    onOpenAppleMusic = { openAppleMusicApp() },
+                    onSelectCaptureScopeMode = { mode -> rootDacManager.setCaptureScopeMode(mode) },
+                    onSelectTargetApp = { app -> rootDacManager.selectTargetApp(app) },
+                    onRefreshInstalledApps = { rootDacManager.refreshInstalledApps() },
+                    onOpenPreferredPlayer = { openPreferredPlayerApp() },
                     onRequestBatteryOptExemption = { requestIgnoreBatteryOptimizations() },
+                    onAcceptXringHubDisclaimer = { rootDacManager.acceptXringHubDisclaimer() },
+                    onUnlockXringDirectForTesting = { rootDacManager.unlockXringDirectForTesting() },
                     onConnectDevice = { rootDacManager.requestConnect(it.device) },
                     onDisconnect = { rootDacManager.disconnect() },
                     onStartRootBridge = { rootDacManager.startRootLoopbackBridge() },
@@ -158,13 +193,19 @@ class MainActivity : ComponentActivity() {
         refreshBatteryOptStatus()
     }
 
-    private fun openAppleMusicApp() {
-        val launchIntent = packageManager.getLaunchIntentForPackage(AppleMusicSpecSniffer.APPLE_MUSIC_PKG)
+    private fun openPreferredPlayerApp() {
+        val target = rootDacManager.resolvePreferredLaunchTarget()
+        if (target == null) {
+            Toast.makeText(this, currentStrings().toastPickAppFirst, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val (pkg, label) = target
+        val launchIntent = packageManager.getLaunchIntentForPackage(pkg)
         if (launchIntent != null) {
             launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             startActivity(launchIntent)
         } else {
-            Toast.makeText(this, currentStrings().toastAppleMusicMissing, Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, currentStrings().toastAppMissing(label), Toast.LENGTH_SHORT).show()
         }
     }
 

@@ -32,6 +32,8 @@ data class LspSourceFormatEvent(
     val rawChannels: Int,
     val trackId: Int,
     val pid: Int,
+    val uid: Int = -1,
+    val packageName: String = AppleMusicAudioTrackHook.TARGET_PACKAGE,
     val routeSummary: String = ""
 ) {
     fun sameHardwareSpec(other: LspSourceFormatEvent?): Boolean {
@@ -42,17 +44,33 @@ data class LspSourceFormatEvent(
     }
 }
 
+data class LspClientInfo(
+    val pid: Int = 0,
+    val uid: Int = -1,
+    val packageName: String = "",
+    val processName: String = ""
+)
+
 data class LspConnectionStatus(
     val listening: Boolean = false,
     val clientConnected: Boolean = false,
     val connectedPids: Set<Int> = emptySet(),
+    val connectedPackages: Set<String> = emptySet(),
     val connectedProcess: String = "",
+    val activePackageName: String = "",
+    val activeUid: Int = -1,
     val activeFormat: LspSourceFormatEvent? = null,
     val totalFramesReceived: Long = 0L
 )
 
 /**
- * Localhost (`127.0.0.1:39528`) Bit-Perfect TCP Receiver for [AppleMusicAudioTrackHook].
+ * Localhost (`127.0.0.1:39528`) Universal Multi-App Bit-Perfect TCP Receiver
+ * for [AppleMusicAudioTrackHook].
+ *
+ * Supports multiple simultaneously hooked LSPosed music/audio apps:
+ * - In Global mode (`targetUidFilter == null`), whichever hooked app actively streams audio
+ *   seamlessly owns the DAC hardware clock and updates the live tracked app telemetry.
+ * - In Single-App Lock mode (`targetUidFilter > 0`), only PCM from the locked UID is accepted.
  */
 class LspDirectServer(
     private val onLog: (level: Int, msg: String) -> Unit
@@ -64,7 +82,7 @@ class LspDirectServer(
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val running = AtomicBoolean(false)
-    private val activeClients = ConcurrentHashMap<Socket, Int>()
+    private val activeClients = ConcurrentHashMap<Socket, LspClientInfo>()
 
     @Volatile
     private var serverSocket: ServerSocket? = null
@@ -73,31 +91,47 @@ class LspDirectServer(
     @Volatile
     private var configuredFormat: LspSourceFormatEvent? = null
 
+    @Volatile
+    private var activeStreamSocket: Socket? = null
+
+    @Volatile
+    private var targetUidFilter: Int? = null
+
     private val _status = MutableStateFlow(LspConnectionStatus())
     val status: StateFlow<LspConnectionStatus> = _status.asStateFlow()
 
     val isRunning: Boolean
         get() = running.get()
 
+    fun setTargetUidFilter(uid: Int?) {
+        targetUidFilter = uid?.takeIf { it > 0 }
+        configuredFormat = null
+        activeStreamSocket = null
+    }
+
     fun start(
+        targetUid: Int? = null,
         onPrepareHardwareForFormat: suspend (LspSourceFormatEvent) -> Boolean,
         onFlushRequested: suspend (String) -> Unit
     ): Result<Unit> {
         stop()
+        targetUidFilter = targetUid?.takeIf { it > 0 }
 
         return try {
             val bindAddr = InetAddress.getByName(AppleMusicAudioTrackHook.BRIDGE_HOST)
-            val srv = ServerSocket(AppleMusicAudioTrackHook.BRIDGE_PORT, 4, bindAddr).apply {
+            val srv = ServerSocket(AppleMusicAudioTrackHook.BRIDGE_PORT, 8, bindAddr).apply {
                 reuseAddress = true
             }
             serverSocket = srv
             configuredFormat = null
+            activeStreamSocket = null
             running.set(true)
             _status.value = LspConnectionStatus(listening = true)
 
+            val scopeDesc = targetUidFilter?.let { "单应用锁定 UID=$it" } ?: "全应用自动追踪"
             onLog(
                 1,
-                "LSPosed 源码直截监听已启动 (127.0.0.1:${AppleMusicAudioTrackHook.BRIDGE_PORT}, TCP_NODELAY, 零 r_submix / 零僵尸路由)"
+                "LSPosed 通用源码直截监听已启动 (127.0.0.1:${AppleMusicAudioTrackHook.BRIDGE_PORT}, $scopeDesc, TCP_NODELAY, 零 r_submix)"
             )
 
             acceptJob = scope.launch {
@@ -137,11 +171,17 @@ class LspDirectServer(
         }
         activeClients.clear()
         configuredFormat = null
+        activeStreamSocket = null
         _status.value = LspConnectionStatus(listening = false)
 
         if (wasRunning) {
-            onLog(1, "LSPosed 源码直截 TCP 服务已关闭 (Apple Music 将自动恢复手机扬声器路由与音量)")
+            onLog(1, "LSPosed 源码直截 TCP 服务已关闭（已勾选应用将自动恢复原系统路由）")
         }
+    }
+
+    private fun isUidAllowed(uid: Int): Boolean {
+        val filter = targetUidFilter ?: return true
+        return uid <= 0 || uid == filter
     }
 
     private suspend fun handleClientSocket(
@@ -155,7 +195,7 @@ class LspDirectServer(
             Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
         }
 
-        activeClients[socket] = 0
+        activeClients[socket] = LspClientInfo()
         refreshConnectionStatus()
 
         val directBuf = ByteBuffer.allocateDirect(DIRECT_BUF_BYTES).order(ByteOrder.nativeOrder())
@@ -189,27 +229,46 @@ class LspDirectServer(
                     AppleMusicAudioTrackHook.MSG_HELLO -> {
                         val meta = readStringPayload(input, payloadLen)
                         val pid = parseMetaInt(meta, "pid", trackIdOrPid)
+                        val uid = parseMetaInt(meta, "uid", -1)
                         val proc = parseMetaStr(meta, "proc", AppleMusicAudioTrackHook.TARGET_PACKAGE)
-                        val prevPid = activeClients.put(socket, pid)
-                        if (prevPid == null || prevPid == 0) {
-                            onLog(1, "✓ LSPosed 模块已握手连接: $proc (PID=$pid)")
+                        val pkg = parseMetaStr(meta, "pkg", proc.substringBefore(':'))
+                        val prev = activeClients.put(
+                            socket,
+                            LspClientInfo(pid = pid, uid = uid, packageName = pkg, processName = proc)
+                        )
+                        if (prev == null || prev.pid == 0) {
+                            onLog(1, "✓ LSPosed 钩子已握手连接: $pkg (PID=$pid, UID=$uid)")
                         }
-                        refreshConnectionStatus(processName = proc)
+                        refreshConnectionStatus()
                     }
 
                     AppleMusicAudioTrackHook.MSG_FORMAT_CONFIG -> {
                         val meta = readStringPayload(input, payloadLen)
+                        val clientInfo = activeClients[socket] ?: LspClientInfo()
                         val encName = parseMetaStr(meta, "enc", formatCodeToName(formatCode))
                         val rawCh = parseMetaInt(meta, "rawCh", channels)
-                        val pid = parseMetaInt(meta, "pid", activeClients[socket] ?: 0)
+                        val pid = parseMetaInt(meta, "pid", clientInfo.pid)
+                        val uid = parseMetaInt(meta, "uid", clientInfo.uid)
+                        val proc = parseMetaStr(meta, "proc", clientInfo.processName.ifBlank { AppleMusicAudioTrackHook.TARGET_PACKAGE })
+                        val pkg = parseMetaStr(meta, "pkg", clientInfo.packageName.ifBlank { proc.substringBefore(':') })
                         val routeStr = parseMetaStr(meta, "route", "unknown")
-                        if (pid > 0) activeClients[socket] = pid
+
+                        activeClients[socket] = LspClientInfo(
+                            pid = pid,
+                            uid = uid,
+                            packageName = pkg,
+                            processName = proc
+                        )
+
+                        if (!isUidAllowed(uid)) {
+                            continue
+                        }
 
                         if (rawCh > 2 && !warnedMultichannel) {
                             warnedMultichannel = true
                             onLog(
                                 2,
-                                "检测到 Apple Music 输出 ${rawCh} 声道音频（可能开启了杜比全景声），已自动提取前左/前右双声道；建议关闭杜比全景声以获取纯正双声道 Hi-Res 192kHz 源码。"
+                                "检测到 [$pkg] 输出 ${rawCh} 声道音频（可能开启了杜比全景声），已自动提取前左/前右双声道；建议关闭全景声以获取纯正双声道 Hi-Res 源码。"
                             )
                         } else if (rawCh <= 2) {
                             warnedMultichannel = false
@@ -223,13 +282,17 @@ class LspDirectServer(
                             rawChannels = rawCh,
                             trackId = trackIdOrPid,
                             pid = pid,
+                            uid = uid,
+                            packageName = pkg,
                             routeSummary = routeStr
                         )
                         onLog(
                             1,
-                            "[LSP] 收到音轨配置: ${evt.sourceBitDepth}-bit/${evt.sampleRate}Hz (${evt.encodingName}), 静音时钟锚定路由=${evt.routeSummary}"
+                            "[LSP] 收到 [$pkg] 音轨配置: ${evt.sourceBitDepth}-bit/${evt.sampleRate}Hz (${evt.encodingName}), 锚定路由=${evt.routeSummary}"
                         )
-                        if (!evt.sameHardwareSpec(configuredFormat)) {
+                        val prevSocket = activeStreamSocket
+                        activeStreamSocket = socket
+                        if (!evt.sameHardwareSpec(configuredFormat) || prevSocket !== socket) {
                             val ok = onPrepareHardwareForFormat(evt)
                             if (ok) {
                                 configuredFormat = evt
@@ -243,8 +306,11 @@ class LspDirectServer(
 
                     AppleMusicAudioTrackHook.MSG_FLUSH -> {
                         val reason = readStringPayload(input, payloadLen)
+                        val ownerSock = activeStreamSocket
                         val cur = configuredFormat
-                        if (cur == null || cur.trackId == 0 || cur.trackId == trackIdOrPid) {
+                        if ((ownerSock == null || ownerSock === socket) &&
+                            (cur == null || cur.trackId == 0 || cur.trackId == trackIdOrPid)
+                        ) {
                             onFlushRequested(reason)
                         }
                     }
@@ -252,11 +318,20 @@ class LspDirectServer(
                     AppleMusicAudioTrackHook.MSG_PCM_DATA -> {
                         if (payloadLen == 0) continue
 
+                        val clientInfo = activeClients[socket] ?: LspClientInfo()
+                        if (!isUidAllowed(clientInfo.uid)) {
+                            skipFully(input, payloadLen)
+                            continue
+                        }
+
                         val curCfg = configuredFormat
+                        val prevSocket = activeStreamSocket
                         if (curCfg == null ||
+                            prevSocket !== socket ||
                             curCfg.sampleRate != sampleRate ||
                             curCfg.formatCode != formatCode
                         ) {
+                            activeStreamSocket = socket
                             val autoEvt = LspSourceFormatEvent(
                                 sampleRate = sampleRate,
                                 formatCode = formatCode,
@@ -264,7 +339,9 @@ class LspDirectServer(
                                 encodingName = formatCodeToName(formatCode),
                                 rawChannels = channels,
                                 trackId = trackIdOrPid,
-                                pid = activeClients[socket] ?: 0
+                                pid = clientInfo.pid,
+                                uid = clientInfo.uid,
+                                packageName = clientInfo.packageName.ifBlank { AppleMusicAudioTrackHook.TARGET_PACKAGE }
                             )
                             val ok = onPrepareHardwareForFormat(autoEvt)
                             if (ok) {
@@ -290,8 +367,7 @@ class LspDirectServer(
                             if (wholeFrames <= 0) continue
                             val validBytes = wholeFrames * stereoFrameBytes
 
-                            // Zero-allocation 20ns primitive JNI check: apply smooth TCP flow control
-                            // only if 4MB SPSC buffer exceeds ~1100ms (never drops frames!)
+                            // Zero-allocation 20ns primitive JNI check: smooth TCP flow control
                             var guardSpins = 0
                             while (running.get() && guardSpins < 30) {
                                 val bufMs = NativeUsbAudioBridge.getBufferedDurationMs()
@@ -328,28 +404,43 @@ class LspDirectServer(
                 onLog(2, "LSPosed 客户端连接断开: ${e.message}")
             }
         } finally {
-            val removedPid = activeClients.remove(socket)
+            val removed = activeClients.remove(socket)
+            if (activeStreamSocket === socket) {
+                activeStreamSocket = null
+            }
             runCatching { socket.close() }
-            if (running.get() && removedPid != null && removedPid > 0) {
-                onLog(1, "Apple Music 进程 (PID=$removedPid) 已断开连接")
+            if (running.get() && removed != null && removed.pid > 0) {
+                val label = removed.packageName.ifBlank { removed.processName }
+                onLog(1, "LSPosed 客户端已断开: $label (PID=${removed.pid})")
             }
             refreshConnectionStatus()
         }
     }
 
-    private fun refreshConnectionStatus(
-        processName: String? = null,
-        activeFormat: LspSourceFormatEvent? = null
-    ) {
-        val pids = activeClients.values.filter { it > 0 }.toSet()
+    private fun refreshConnectionStatus(activeFormat: LspSourceFormatEvent? = null) {
+        val clients = activeClients.values.toList()
+        val pids = clients.mapNotNull { it.pid.takeIf { p -> p > 0 } }.toSet()
+        val pkgs = clients.mapNotNull { it.packageName.takeIf { s -> s.isNotBlank() } }.toSet()
         val prev = _status.value
         val connected = activeClients.isNotEmpty()
+        val ownerInfo = activeStreamSocket?.let { activeClients[it] } ?: clients.lastOrNull()
+        val resolvedFormat = activeFormat ?: if (connected) prev.activeFormat else null
+        val resolvedPkg = resolvedFormat?.packageName?.takeIf { it.isNotBlank() }
+            ?: ownerInfo?.packageName?.takeIf { it.isNotBlank() }
+            ?: ""
+        val resolvedUid = resolvedFormat?.uid?.takeIf { it > 0 }
+            ?: ownerInfo?.uid?.takeIf { it > 0 }
+            ?: -1
+
         _status.value = prev.copy(
             listening = running.get(),
             clientConnected = connected,
             connectedPids = pids,
-            connectedProcess = processName ?: if (connected) prev.connectedProcess else "",
-            activeFormat = activeFormat ?: if (connected) prev.activeFormat else null
+            connectedPackages = pkgs,
+            connectedProcess = ownerInfo?.processName?.ifBlank { resolvedPkg } ?: "",
+            activePackageName = if (connected) resolvedPkg else "",
+            activeUid = if (connected) resolvedUid else -1,
+            activeFormat = resolvedFormat
         )
     }
 

@@ -1,6 +1,19 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <!-- Recommended LSPosed scope (users may freely check ANY music, audio, or game app in LSPosed) -->
     <string-array name="xposedscope">
         <item>com.apple.android.music</item>
+        <item>com.netease.cloudmusic</item>
+        <item>com.tencent.qqmusic</item>
+        <item>com.kugou.android</item>
+        <item>com.spotify.music</item>
+        <item>com.aspiro.tidal</item>
+        <item>com.qobuz.music</item>
+        <item>com.google.android.apps.youtube.music</item>
+        <item>jp.co.eisys.dlsitesound</item>
+        <item>tv.danmaku.bili</item>
+        <item>com.foobar2000.foobar2000</item>
+        <item>com.maxmpz.audioplayer</item>
+        <item>com.salt.music</item>
     </string-array>
 </resources>

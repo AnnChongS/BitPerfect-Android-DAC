@@ -119,6 +119,8 @@ object NativeUsbAudioBridge {
 
     private external fun nativeSetLogListener(listener: NativeLogListener?)
 
+    private external fun nativeSetTraceFilePath(path: String)
+
     private external fun nativeSetIsoThreadListener(listener: NativeIsoThreadListener?)
 
     private external fun nativeGetIsoThreadTid(): Int
@@ -128,12 +130,13 @@ object NativeUsbAudioBridge {
         vendorId: Int,
         productId: Int,
         fallbackName: String,
-        initialVolumeDb: Double
+        initialVolumeDb: Double,
+        isQualcommPlatform: Boolean
     ): String
 
     private external fun nativeGetLastReport(): String
 
-    private external fun nativeClose(restoreUnityVolume: Boolean, resetUsbPort: Boolean)
+    private external fun nativeClose(restoreUnityVolume: Boolean)
 
     private external fun nativeStartSineTest(sampleRate: Int, preferredBitDepth: Int): String
 
@@ -163,6 +166,10 @@ object NativeUsbAudioBridge {
         nativeSetLogListener(listener)
     }
 
+    fun setTraceFilePath(path: String) {
+        nativeSetTraceFilePath(path)
+    }
+
     fun setIsoThreadListener(listener: NativeIsoThreadListener?) {
         nativeSetIsoThreadListener(listener)
     }
@@ -176,9 +183,17 @@ object NativeUsbAudioBridge {
         vendorId: Int,
         productId: Int,
         fallbackName: String,
-        initialVolumeDb: Double = 0.0
+        initialVolumeDb: Double = 0.0,
+        isQualcommPlatform: Boolean = true
     ): InspectResult {
-        val rawJson = nativeOpenAndInspect(fd, vendorId, productId, fallbackName, initialVolumeDb)
+        val rawJson = nativeOpenAndInspect(
+            fd,
+            vendorId,
+            productId,
+            fallbackName,
+            initialVolumeDb,
+            isQualcommPlatform
+        )
         return try {
             val root = JSONObject(rawJson)
             if (!root.optBoolean("ok", false)) {
@@ -328,8 +343,8 @@ object NativeUsbAudioBridge {
         }
     }
 
-    fun close(restoreUnityVolume: Boolean = true, resetUsbPort: Boolean = false) {
-        nativeClose(restoreUnityVolume, resetUsbPort)
+    fun close(restoreUnityVolume: Boolean = true) {
+        nativeClose(restoreUnityVolume)
     }
 
     private fun parseSimpleOkResponse(rawJson: String): Result<Unit> {
