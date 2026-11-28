@@ -1050,6 +1050,9 @@ void UsbDacEngine::flushCaptureBuffer() {
     if (!isOpen_ || !handle_ || !hardwareConfigured_ || !captureArmed_.load(std::memory_order_acquire)) {
         return;
     }
+    const bool alreadyClean = capturePrefilling_.load(std::memory_order_acquire) &&
+                              !isoStreamer_.isRunning() &&
+                              ringBuffer_.availableRead() == 0;
     capturePrefilling_.store(true, std::memory_order_release);
     isoStreamer_.stop();
     ringBuffer_.reset();
@@ -1057,8 +1060,10 @@ void UsbDacEngine::flushCaptureBuffer() {
     peakDbfs_.store(-120.0, std::memory_order_relaxed);
     driftCooldownBlocks_ = 0;
     prevBlockHadAudio_ = false;
-    BP_LOGI("Capture SPSC buffer flushed cleanly (DAC clock @ %u Hz kept locked, re-armed pre-fill)",
-            activeSampleRate_);
+    if (!alreadyClean) {
+        BP_LOGI("Capture SPSC buffer flushed cleanly (DAC clock @ %u Hz kept locked, re-armed pre-fill)",
+                activeSampleRate_);
+    }
 }
 
 double UsbDacEngine::getBufferedDurationMs() const {

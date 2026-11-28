@@ -947,7 +947,11 @@ class RootDacManager(context: Context) {
                     packageName = if (scopeMode == CaptureScopeMode.SINGLE_APP) _selectedApp.value?.packageName else null,
                     appLabel = if (scopeMode == CaptureScopeMode.SINGLE_APP) _selectedApp.value?.label else null
                 )
-                reconfigureRootSubmixLocked(initialSpec)
+                val initialOk = reconfigureRootSubmixLocked(initialSpec)
+                if (!initialOk) {
+                    _bridgeState.update { it.copy(active = false) }
+                    return@withLock
+                }
 
                 specSniffer.start(targetUid = targetUid) { detectedSpec ->
                     scope.launch {
@@ -1077,10 +1081,10 @@ class RootDacManager(context: Context) {
         }
     }
 
-    private suspend fun reconfigureRootSubmixLocked(sourceSpec: DetectedAudioSpec) {
-        val session = activeSession ?: return
+    private suspend fun reconfigureRootSubmixLocked(sourceSpec: DetectedAudioSpec): Boolean {
+        val session = activeSession ?: return false
         val state = _bridgeState.value
-        if (!state.active || state.engineMode != RootCaptureEngineMode.ROOT_SUBMIX_LOOPBACK) return
+        if (!state.active || state.engineMode != RootCaptureEngineMode.ROOT_SUBMIX_LOOPBACK) return false
 
         val targetUid = resolveEffectiveTargetUid()
         val lowLatency = isLowLatencyMode()
@@ -1106,7 +1110,7 @@ class RootDacManager(context: Context) {
             val msg = "DAC 硬件时钟切换失败: ${err.message}"
             appendLog(3, "KT", msg)
             _bridgeState.update { it.copy(statusMessage = msg) }
-            return
+            return false
         }
 
         lastAppliedVolumeDb = Double.NaN
@@ -1131,7 +1135,7 @@ class RootDacManager(context: Context) {
             appendLog(3, "KT", msg)
             NativeUsbAudioBridge.stopStream()
             _bridgeState.update { it.copy(statusMessage = msg) }
-            return
+            return false
         }
 
         val updated = _bridgeState.value.copy(
@@ -1154,6 +1158,7 @@ class RootDacManager(context: Context) {
         val summary = updated.formatPathSummary() ?: "Root 独占环回运行中"
         RootDacService.updateStatus(appContext, summary)
         _telemetry.value = NativeUsbAudioBridge.getTelemetry()
+        return true
     }
 
     fun stopRootLoopbackBridge() {

@@ -158,7 +158,6 @@ public final class RootLoopbackDaemon {
 
         int ruleMatchUsage = getStaticIntField(ruleClass, "RULE_MATCH_ATTRIBUTE_USAGE", 0x1);
         int ruleMatchUid = getStaticIntField(ruleClass, "RULE_MATCH_UID", 0x4);
-        int ruleExcludeUid = getStaticIntField(ruleClass, "RULE_EXCLUDE_UID", 0x8004);
 
         Object builder = builderClass.getDeclaredConstructor().newInstance();
 
@@ -176,12 +175,21 @@ public final class RootLoopbackDaemon {
         addRule.invoke(builder, gameAttr, ruleMatchUsage);
         addRule.invoke(builder, unknownAttr, ruleMatchUsage);
 
-        Method addMixRule = builderClass.getMethod("addMixRule", int.class, Object.class);
         if (targetUid > 0) {
+            Method addMixRule = builderClass.getMethod("addMixRule", int.class, Object.class);
             addMixRule.invoke(builder, ruleMatchUid, Integer.valueOf(targetUid));
         } else if (excludeUid > 0) {
-            // Global Media + Game mode: capture all third-party apps while excluding BitPerfect Root DAC itself
-            addMixRule.invoke(builder, ruleExcludeUid, Integer.valueOf(excludeUid));
+            // Global Media + Game mode: capture all third-party apps while excluding BitPerfect Root DAC itself.
+            // AOSP AudioMixingRule.Builder requires excludeMixRule(RULE_MATCH_UID, uid) — passing
+            // RULE_EXCLUDE_UID (0x8004 = 32772) into addMixRule() fails isValidSystemApiRule()!
+            try {
+                Method excludeMixRule = builderClass.getMethod("excludeMixRule", int.class, Object.class);
+                excludeMixRule.invoke(builder, ruleMatchUid, Integer.valueOf(excludeUid));
+            } catch (Throwable t) {
+                Throwable cause = (t.getCause() != null) ? t.getCause() : t;
+                logErr("excludeMixRule(RULE_MATCH_UID, " + excludeUid + ") unavailable (" + cause
+                        + "); proceeding with global usage rules only");
+            }
         }
 
         // IMPORTANT: Do NOT call allowPrivilegedPlaybackCapture(true)!
