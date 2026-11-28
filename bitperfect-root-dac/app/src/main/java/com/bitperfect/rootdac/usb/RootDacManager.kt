@@ -41,6 +41,9 @@ import com.bitperfect.rootdac.root.AppleMusicSpecSniffer
 import com.bitperfect.rootdac.root.DetectedAudioSpec
 import com.bitperfect.rootdac.root.RemoteSubmixProfile
 import com.bitperfect.rootdac.root.SnifferStatus
+import com.bitperfect.rootdac.root.XringAdspBypassHelper
+import com.bitperfect.rootdac.root.XringBypassState
+import com.bitperfect.rootdac.root.XringBypassStatus
 import com.bitperfect.rootdac.service.RootDacService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -99,9 +102,7 @@ data class DiscoveredUsbAudioDevice(
     val vidPid: String,
     val hasPermission: Boolean,
     val audioInterfaceCount: Int,
-    val topologyInfo: UsbTopologyInfo,
-    val isBlockedDirectXring: Boolean = false,
-    val isXringHubWarning: Boolean = false
+    val topologyInfo: UsbTopologyInfo
 )
 
 data class SineTestPreset(
@@ -156,13 +157,6 @@ sealed class DacConnectionState {
         val fullReport: String
     ) : DacConnectionState()
 
-    data class BlockedBySoc(
-        val displayName: String,
-        val vidPid: String,
-        val topologyDetail: String,
-        val circuitBreakerTripped: Boolean = false
-    ) : DacConnectionState()
-
     data class Error(val message: String) : DacConnectionState()
 }
 
@@ -208,18 +202,9 @@ class RootDacManager(context: Context) {
     @Volatile
     private var pendingAutoStartBridge = false
 
-    // Xiaomi XRING Direct-USB Protection & Runtime ADSP-Reset Circuit Breaker
+    // Xiaomi XRING Root Kernel ADSP Bypass (debugfs audio_debug/audio_usb)
     @Volatile
-    private var lastXringClaimStartMs: Long = 0L
-
-    @Volatile
-    private var xringAdspCircuitBreakerTripped: Boolean = false
-
-    @Volatile
-    private var xringDirectOverrideUnlocked: Boolean = false
-
-    @Volatile
-    private var lastLoggedXringBlockKey: String = ""
+    private var isBouncingXringAdsp: Boolean = false
 
     private var receiversRegistered = false
     private var telemetryJob: Job? = null
@@ -242,8 +227,13 @@ class RootDacManager(context: Context) {
         appendLog(level, "LSP", msg)
     }
 
+    private val xringBypassHelper = XringAdspBypassHelper { level, msg ->
+        appendLog(level, "XRING", msg)
+    }
+
     val snifferStatus: StateFlow<SnifferStatus> = specSniffer.status
     val lspStatus: StateFlow<LspConnectionStatus> = lspDirectServer.status
+    val xringBypassStatus: StateFlow<XringBypassStatus> = xringBypassHelper.status
 
     private val _remoteSubmixProfile = MutableStateFlow<RemoteSubmixProfile?>(null)
     val remoteSubmixProfile: StateFlow<RemoteSubmixProfile?> = _remoteSubmixProfile.asStateFlow()
@@ -273,15 +263,6 @@ class RootDacManager(context: Context) {
 
     private val _connectionState = MutableStateFlow<DacConnectionState>(DacConnectionState.Disconnected)
     val connectionState: StateFlow<DacConnectionState> = _connectionState.asStateFlow()
-
-    private val _xringHubDisclaimerActive = MutableStateFlow(false)
-    val xringHubDisclaimerActive: StateFlow<Boolean> = _xringHubDisclaimerActive.asStateFlow()
-
-    private val _xringHubDisclaimerAccepted = MutableStateFlow(false)
-    val xringHubDisclaimerAccepted: StateFlow<Boolean> = _xringHubDisclaimerAccepted.asStateFlow()
-
-    private val _xringDirectOverrideActive = MutableStateFlow(false)
-    val xringDirectOverrideActive: StateFlow<Boolean> = _xringDirectOverrideActive.asStateFlow()
 
     private val _telemetry = MutableStateFlow(StreamTelemetry())
     val telemetry: StateFlow<StreamTelemetry> = _telemetry.asStateFlow()
@@ -351,30 +332,29 @@ class RootDacManager(context: Context) {
             when (intent.action) {
                 UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
                     val dev = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
-                    appendLog(1, "KT", "检测到 USB 设备接入: ${dev?.let(::deviceDisplayName) ?: "unknown"}")
+                    if (isBouncingXringAdsp) {
+                        appendLog(0, "XRING", "ADSP 旁路重枚举：检测到新 USB 设备接入 (${dev?.let(::deviceDisplayName) ?: "unknown"})")
+                    } else {
+                        appendLog(1, "KT", "检测到 USB 设备接入: ${dev?.let(::deviceDisplayName) ?: "unknown"}")
+                    }
                     refreshDevices()
                 }
                 UsbManager.ACTION_USB_DEVICE_DETACHED -> {
                     val dev = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
-                    appendLog(2, "KT", "检测到 USB 设备拔出: ${dev?.let(::deviceDisplayName) ?: "unknown"}")
-                    val elapsedSinceClaim = SystemClock.elapsedRealtime() - lastXringClaimStartMs
-                    if (socProfile.vendor == SocVendor.XRING && lastXringClaimStartMs > 0L && elapsedSinceClaim in 0L..3500L) {
-                        xringAdspCircuitBreakerTripped = true
-                        xringDirectOverrideUnlocked = false
-                        _xringDirectOverrideActive.value = false
-                        appendLog(
-                            3,
-                            "XRING-GUARD",
-                            "检测到接管 USB 后 ${elapsedSinceClaim}ms 内发生断连（玄戒内核 ADSP 总线复位），已自动熔断重新上锁以防死机！"
-                        )
+                    if (isBouncingXringAdsp) {
+                        appendLog(0, "XRING", "ADSP 旁路重枚举中，忽略瞬态 USB 断连事件")
+                        return
                     }
-                    _xringHubDisclaimerAccepted.value = false
+                    appendLog(2, "KT", "检测到 USB 设备拔出: ${dev?.let(::deviceDisplayName) ?: "unknown"}")
                     if (dev != null && activeSession?.device?.deviceId == dev.deviceId) {
-                        xringDirectOverrideUnlocked = false
-                        _xringDirectOverrideActive.value = false
-                        disconnect("USB DAC 已物理拔出")
+                        disconnect("USB DAC 已物理拔出", restoreXringStockAdsp = false)
                     }
                     refreshDevices()
+                    if (socProfile.vendor == SocVendor.XRING) {
+                        scope.launch {
+                            xringBypassHelper.armDirectBypassIfNeeded("USB 拔出后自动保持旁路就绪")
+                        }
+                    }
                 }
             }
         }
@@ -438,12 +418,49 @@ class RootDacManager(context: Context) {
             receiversRegistered = true
         }
         refreshDevices()
+
+        if (socProfile.vendor == SocVendor.XRING) {
+            scope.launch {
+                initializeXringBypassOnStartup()
+            }
+        }
+    }
+
+    fun onRootAccessConfirmed() {
+        if (socProfile.vendor == SocVendor.XRING &&
+            xringBypassStatus.value.state in setOf(
+                XringBypassState.NO_ROOT,
+                XringBypassState.NOT_APPLICABLE,
+                XringBypassState.ERROR
+            )
+        ) {
+            scope.launch {
+                initializeXringBypassOnStartup()
+            }
+        }
+    }
+
+    private suspend fun initializeXringBypassOnStartup() {
+        val result = xringBypassHelper.initializeOnStartup { bouncing ->
+            isBouncingXringAdsp = bouncing
+        }
+        if (result.reEnumerated) {
+            delay(250L)
+            refreshDevices()
+        }
     }
 
     fun stop() {
         runBlocking {
-            withTimeoutOrNull(1500L) {
-                disconnectInternal("Manager stopped")
+            withTimeoutOrNull(1800L) {
+                val hadSession = activeSession != null
+                disconnectInternal(
+                    reason = "Manager stopped",
+                    restoreXringStockAdsp = (socProfile.vendor == SocVendor.XRING)
+                )
+                if (!hadSession && socProfile.vendor == SocVendor.XRING) {
+                    xringBypassHelper.restoreStockAdspMode("应用退出恢复默认")
+                }
             }
         }
         if (receiversRegistered) {
@@ -469,32 +486,6 @@ class RootDacManager(context: Context) {
             }
             "${entry.timestamp} [$lvl/${entry.source}] ${entry.message}"
         }
-    }
-
-    // -------------------------------------------------------------------------
-    // XRING Guard & Hub Disclaimer Controls
-    // -------------------------------------------------------------------------
-
-    fun acceptXringHubDisclaimer() {
-        _xringHubDisclaimerAccepted.value = true
-        appendLog(2, "XRING-GUARD", "用户已确认玄戒 USB Hub 实验性兼容模式免责声明（稳定性与音质不作保证）")
-    }
-
-    fun unlockXringDirectForTesting() {
-        if (socProfile.vendor != SocVendor.XRING) return
-        xringAdspCircuitBreakerTripped = false
-        xringDirectOverrideUnlocked = true
-        _xringDirectOverrideActive.value = true
-        lastLoggedXringBlockKey = ""
-        appendLog(
-            2,
-            "XRING-GUARD",
-            "用户已通过高风险红色免责确认，临时解锁玄戒直插测试模式（仅本次插拔有效；若触发 ADSP 复位断连将自动熔断重锁）"
-        )
-        if (_connectionState.value is DacConnectionState.BlockedBySoc) {
-            _connectionState.value = DacConnectionState.Disconnected
-        }
-        refreshDevices()
     }
 
     // -------------------------------------------------------------------------
@@ -636,11 +627,11 @@ class RootDacManager(context: Context) {
     fun dumpSnifferDiagnosticSnapshot(onReady: ((String) -> Unit)? = null) {
         val t = NativeUsbAudioBridge.getTelemetry()
         val usbTopo = _discoveredDevices.value.firstOrNull()?.let { d ->
-            "${d.topologyInfo.topology.name} (${d.topologyInfo.detail}) blocked=${d.isBlockedDirectXring} hubWarn=${d.isXringHubWarning}"
+            "${d.topologyInfo.topology.name} (${d.topologyInfo.detail})"
         } ?: "none"
         val diagHeader = buildString {
             append("Platform: ${socProfile.diagnosticSummary()}\n")
-            append("UsbTopology: $usbTopo | xringBreaker=$xringAdspCircuitBreakerTripped | xringOverride=$xringDirectOverrideUnlocked\n")
+            append("UsbTopology: $usbTopo | XringBypass: ${xringBypassStatus.value.diagnosticSummary()}\n")
             append("Scope: ${_captureScopeMode.value.name} (selected=${_selectedApp.value?.packageName ?: "GLOBAL"}, tracked=${_trackedPlayer.value?.packageName ?: "none"})\n")
             append("Engine: ${_engineMode.value.name} | lspConnected=${lspStatus.value.clientConnected} (${lspStatus.value.connectedPackages}) | submix=${_remoteSubmixProfile.value?.rawSummary ?: "unprobed"}\n")
             append("Telemetry: streaming=${t.streaming}, rate=${t.sampleRate}Hz, fmt=${t.format}, SPSC=${"%.1f".format(t.bufferedMs)}/${t.targetBufferMs}ms (min=${"%.1f".format(t.minBufferedMs)}ms), underruns=${t.underruns}, xferErr=${t.transferErrors}, maxGap=${"%.2f".format(t.maxUsbGapMs)}ms, drift=(+${t.driftInsertedFrames}/-${t.driftDroppedFrames}), peak=${"%.1f".format(t.peakDbfs)}dBFS")
@@ -669,7 +660,7 @@ class RootDacManager(context: Context) {
     }
 
     // -------------------------------------------------------------------------
-    // USB Discovery & XRING Direct-USB Protection
+    // USB Discovery & XRING Root Kernel ADSP Bypass Preparation
     // -------------------------------------------------------------------------
 
     fun refreshDevices() {
@@ -679,128 +670,34 @@ class RootDacManager(context: Context) {
                 val uniqueAudioIfIds = collectUniqueAudioInterfaces(dev)
                 if (uniqueAudioIfIds.isEmpty()) return@mapNotNull null
                 val topo = UsbTopologyDetector.detect(dev, allUsbDevices, socProfile.vendor)
-                val blocked = UsbTopologyDetector.isBlockedForXringDirectUsb(
-                    socVendor = socProfile.vendor,
-                    info = topo,
-                    circuitBreakerTripped = xringAdspCircuitBreakerTripped,
-                    directTestOverrideUnlocked = xringDirectOverrideUnlocked
-                )
-                val hubWarn = UsbTopologyDetector.isXringHubDisclaimerRequired(
-                    socVendor = socProfile.vendor,
-                    info = topo,
-                    circuitBreakerTripped = xringAdspCircuitBreakerTripped
-                )
                 DiscoveredUsbAudioDevice(
                     device = dev,
                     displayName = deviceDisplayName(dev),
                     vidPid = "%04X:%04X".format(dev.vendorId, dev.productId),
                     hasPermission = usbManager.hasPermission(dev),
                     audioInterfaceCount = uniqueAudioIfIds.size,
-                    topologyInfo = topo,
-                    isBlockedDirectXring = blocked,
-                    isXringHubWarning = hubWarn
+                    topologyInfo = topo
                 )
             }
             .sortedBy { it.displayName }
 
         _discoveredDevices.value = audioDevices
         appendLog(1, "KT", "扫描 USB 总线: 发现 ${audioDevices.size} 台 USB Audio DAC")
-
-        if (audioDevices.isEmpty()) {
-            _xringHubDisclaimerActive.value = false
-            _xringHubDisclaimerAccepted.value = false
-            xringDirectOverrideUnlocked = false
-            _xringDirectOverrideActive.value = false
-            lastLoggedXringBlockKey = ""
-            if (xringAdspCircuitBreakerTripped &&
-                (SystemClock.elapsedRealtime() - lastXringClaimStartMs) > 5000L
-            ) {
-                xringAdspCircuitBreakerTripped = false
-            }
-            if (activeSession == null && _connectionState.value is DacConnectionState.BlockedBySoc) {
-                _connectionState.value = DacConnectionState.Disconnected
-            }
-            return
-        }
-
-        if (socProfile.vendor == SocVendor.XRING) {
-            val hasKernelProvenHub = audioDevices.any {
-                it.topologyInfo.isKernelProven && it.topologyInfo.topology == UsbConnectionTopology.VIA_USB_HUB
-            }
-            if (hasKernelProvenHub && xringAdspCircuitBreakerTripped) {
-                xringAdspCircuitBreakerTripped = false
-                refreshDevices()
-                return
-            }
-
-            _xringHubDisclaimerActive.value = audioDevices.any { it.isXringHubWarning }
-            _xringDirectOverrideActive.value = xringDirectOverrideUnlocked &&
-                audioDevices.any { it.topologyInfo.topology != UsbConnectionTopology.VIA_USB_HUB }
-
-            if (audioDevices.all { it.isBlockedDirectXring }) {
-                val first = audioDevices.first()
-                _xringDirectOverrideActive.value = false
-                _connectionState.value = DacConnectionState.BlockedBySoc(
-                    displayName = first.displayName,
-                    vidPid = first.vidPid,
-                    topologyDetail = first.topologyInfo.detail,
-                    circuitBreakerTripped = xringAdspCircuitBreakerTripped
-                )
-                val blockKey = "${first.device.deviceName}:${first.topologyInfo.detail}:$xringAdspCircuitBreakerTripped"
-                if (blockKey != lastLoggedXringBlockKey) {
-                    lastLoggedXringBlockKey = blockKey
-                    appendLog(
-                        3,
-                        "XRING-GUARD",
-                        "已默认锁定玄戒直插 USB 独占: ${first.displayName} (${first.topologyInfo.detail})。" +
-                            "如需在新机型（玄戒 O1 手机 / 未来 O3）自测，可点击界面红色高风险按钮确认后临时解锁。"
-                    )
-                }
-                return
-            }
-        } else {
-            _xringHubDisclaimerActive.value = false
-            _xringDirectOverrideActive.value = false
-        }
-    }
-
-    private fun enforceXringDirectUsbBlock(device: UsbDevice): Boolean {
-        if (socProfile.vendor != SocVendor.XRING) return false
-        val allUsb = usbManager.deviceList.values
-        val topo = UsbTopologyDetector.detect(device, allUsb, socProfile.vendor)
-        if (!UsbTopologyDetector.isBlockedForXringDirectUsb(
-                socVendor = socProfile.vendor,
-                info = topo,
-                circuitBreakerTripped = xringAdspCircuitBreakerTripped,
-                directTestOverrideUnlocked = xringDirectOverrideUnlocked
-            )
-        ) {
-            return false
-        }
-        val name = deviceDisplayName(device)
-        val vidPid = "%04X:%04X".format(device.vendorId, device.productId)
-        _xringHubDisclaimerActive.value = false
-        _xringDirectOverrideActive.value = false
-        _connectionState.value = DacConnectionState.BlockedBySoc(
-            displayName = name,
-            vidPid = vidPid,
-            topologyDetail = topo.detail,
-            circuitBreakerTripped = xringAdspCircuitBreakerTripped
-        )
-        appendLog(
-            3,
-            "XRING-GUARD",
-            "已拦截玄戒直插 USB 接管请求: $name (${topo.detail}) —— 请先通过红色高风险免责解锁，或改用外接 USB Hub"
-        )
-        return true
     }
 
     fun requestConnect(device: UsbDevice) {
-        if (enforceXringDirectUsbBlock(device)) return
+        scope.launch {
+            val readyDev = prepareXringDeviceForConnect(device) ?: return@launch
+            requestConnectDirect(readyDev, autoStartBridge = false)
+        }
+    }
+
+    private fun requestConnectDirect(device: UsbDevice, autoStartBridge: Boolean) {
         if (usbManager.hasPermission(device)) {
             appendLog(1, "KT", "已有 USB 权限: ${deviceDisplayName(device)}")
-            connectWithPermission(device)
+            connectWithPermission(device, autoStartBridgeAfterConnect = autoStartBridge)
         } else {
+            pendingAutoStartBridge = autoStartBridge
             appendLog(1, "KT", "正在请求 USB 权限: ${deviceDisplayName(device)}...")
             _connectionState.value = DacConnectionState.RequestingPermission(deviceDisplayName(device))
             val explicitIntent = Intent(ACTION_USB_PERMISSION).setPackage(appContext.packageName)
@@ -814,28 +711,136 @@ class RootDacManager(context: Context) {
         }
     }
 
+    private suspend fun prepareXringDeviceForConnect(device: UsbDevice): UsbDevice? {
+        if (socProfile.vendor != SocVendor.XRING) return device
+
+        val origVid = device.vendorId
+        val origPid = device.productId
+        val origDevName = device.deviceName
+        val topo = UsbTopologyDetector.detect(device, usbManager.deviceList.values, socProfile.vendor)
+        if (topo.topology == UsbConnectionTopology.VIA_USB_HUB) {
+            // External USB Hub already stays on ARM xHCI natively.
+            return resolveLiveUsbAudioDevice(device, origVid, origPid) ?: device
+        }
+
+        val status = xringBypassHelper.inspectStatus()
+        when (status.state) {
+            XringBypassState.NO_ROOT -> {
+                val msg = "需要 Root 权限以自动写入玄戒内核旁路开关 (${XringAdspBypassHelper.DEBUGFS_NODE})"
+                appendLog(3, "XRING", msg)
+                _connectionState.value = DacConnectionState.Error(msg)
+                return null
+            }
+            XringBypassState.UNSUPPORTED -> {
+                // Future XRING ROM/SoC without this debugfs node: proceed with standard libusb takeover.
+                return resolveLiveUsbAudioDevice(device, origVid, origPid) ?: device
+            }
+            else -> Unit
+        }
+
+        if (!status.isTrappedInAdsp) {
+            if (status.audioUsbValue != 1) {
+                xringBypassHelper.armDirectBypassIfNeeded("接管前自动确认")
+            }
+            return resolveLiveUsbAudioDevice(device, origVid, origPid) ?: device
+        }
+
+        // Direct-plugged DAC is currently trapped in ADSP Host Mode (plugged in before bypass was armed
+        // or after a previous Release DAC). Release cleanly via snd-usb-audio unbind + audio_usb=1!
+        val name = deviceDisplayName(device)
+        _connectionState.value = DacConnectionState.Connecting(name)
+        appendLog(1, "XRING", "检测到 $name 当前由玄戒 ADSP 托管，正在自动释放并切回纯净 ARM xHCI 直通...")
+
+        val rel = xringBypassHelper.releaseActiveDeviceFromAdspAndRearm { bouncing ->
+            isBouncingXringAdsp = bouncing
+        }
+
+        val freshDev = awaitFreshUsbAudioDevice(
+            vendorId = origVid,
+            productId = origPid,
+            previousDeviceName = origDevName,
+            preferNewDeviceName = rel.reEnumerated
+        )
+        refreshDevices()
+
+        if (rel.success && freshDev != null) {
+            appendLog(1, "XRING", "✓ ADSP 旁路完成，准备独占接管 ${deviceDisplayName(freshDev)} (${freshDev.deviceName})")
+            return freshDev
+        }
+
+        // Fallback safety: make sure audio_usb=1 stays armed so a single physical replug works immediately.
+        xringBypassHelper.armDirectBypassIfNeeded("兜底保持旁路就绪")
+        val hint = "玄戒内核旁路开关已写入 (audio_usb=1)，请拔下小尾巴重新插入一次即可直通"
+        appendLog(2, "XRING", hint)
+        _connectionState.value = DacConnectionState.Error(hint)
+        return null
+    }
+
+    private suspend fun resolveLiveUsbAudioDevice(
+        candidate: UsbDevice,
+        vendorId: Int,
+        productId: Int
+    ): UsbDevice? {
+        val currentList = usbManager.deviceList.values
+        if (currentList.any { it.deviceId == candidate.deviceId }) {
+            return candidate
+        }
+        return awaitFreshUsbAudioDevice(
+            vendorId = vendorId,
+            productId = productId,
+            previousDeviceName = candidate.deviceName,
+            preferNewDeviceName = false,
+            timeoutMs = 800L
+        )
+    }
+
+    private suspend fun awaitFreshUsbAudioDevice(
+        vendorId: Int,
+        productId: Int,
+        previousDeviceName: String?,
+        preferNewDeviceName: Boolean,
+        timeoutMs: Long = 2600L
+    ): UsbDevice? {
+        val start = SystemClock.elapsedRealtime()
+        var fallbackMatch: UsbDevice? = null
+        while (SystemClock.elapsedRealtime() - start < timeoutMs) {
+            val matches = usbManager.deviceList.values.filter { dev ->
+                dev.vendorId == vendorId &&
+                    dev.productId == productId &&
+                    collectUniqueAudioInterfaces(dev).isNotEmpty()
+            }
+            val newNameMatch = matches.firstOrNull {
+                previousDeviceName.isNullOrBlank() || it.deviceName != previousDeviceName
+            }
+            if (newNameMatch != null) {
+                return newNameMatch
+            }
+            if (matches.isNotEmpty()) {
+                fallbackMatch = matches.first()
+                if (!preferNewDeviceName || (SystemClock.elapsedRealtime() - start) >= 900L) {
+                    return fallbackMatch
+                }
+            }
+            delay(100L)
+        }
+        return fallbackMatch
+    }
+
     // -------------------------------------------------------------------------
     // Dual-Engine Bridge Lifecycle: Universal LSPosed 192kHz Direct & Root Loopback
     // -------------------------------------------------------------------------
 
     fun startRootLoopbackBridge() {
         if (activeSession == null) {
-            val firstDev = _discoveredDevices.value.firstOrNull { !it.isBlockedDirectXring }
+            val firstDev = _discoveredDevices.value.firstOrNull()
             if (firstDev == null) {
-                val blockedDev = _discoveredDevices.value.firstOrNull { it.isBlockedDirectXring }
-                if (blockedDev != null) {
-                    enforceXringDirectUsbBlock(blockedDev.device)
-                } else {
-                    appendLog(2, "KT", "未检测到外接 USB DAC，请插入小尾巴后再启动直通")
-                }
+                appendLog(2, "KT", "未检测到外接 USB DAC，请插入小尾巴后再启动直通")
                 return
             }
-            if (usbManager.hasPermission(firstDev.device)) {
-                appendLog(1, "KT", "一键启动：先独占接管 ${firstDev.displayName} 再激活源码直通...")
-                connectWithPermission(firstDev.device, autoStartBridgeAfterConnect = true)
-            } else {
-                pendingAutoStartBridge = true
-                requestConnect(firstDev.device)
+            appendLog(1, "KT", "一键启动：先独占接管 ${firstDev.displayName} 再激活源码直通...")
+            scope.launch {
+                val readyDev = prepareXringDeviceForConnect(firstDev.device) ?: return@launch
+                requestConnectDirect(readyDev, autoStartBridge = true)
             }
             return
         }
@@ -1369,17 +1374,11 @@ class RootDacManager(context: Context) {
         device: UsbDevice,
         autoStartBridgeAfterConnect: Boolean = false
     ) {
-        if (enforceXringDirectUsbBlock(device)) return
         scope.launch {
-            disconnectInternal("切换/重新接管 USB DAC")
+            disconnectInternal("切换/重新接管 USB DAC", restoreXringStockAdsp = false)
 
             val name = deviceDisplayName(device)
-            val vidPid = "%04X:%04X".format(device.vendorId, device.productId)
             _connectionState.value = DacConnectionState.Connecting(name)
-
-            if (socProfile.vendor == SocVendor.XRING) {
-                lastXringClaimStartMs = SystemClock.elapsedRealtime()
-            }
 
             val connection = usbManager.openDevice(device)
             if (connection == null) {
@@ -1416,6 +1415,12 @@ class RootDacManager(context: Context) {
                     _volumeDb.value = initialTel.volumeDb
                     lastAppliedVolumeDb = initialTel.volumeDb
 
+                    // On XRING, libusb_detach_kernel_driver triggers xr_audio_usb_disconnect which
+                    // clears audio_usb back to 0. Re-arm 1 immediately so any future hotplug stays bypassed!
+                    if (socProfile.vendor == SocVendor.XRING) {
+                        xringBypassHelper.armDirectBypassIfNeeded("接管后重新武装")
+                    }
+
                     appendLog(
                         1,
                         "KT",
@@ -1440,24 +1445,7 @@ class RootDacManager(context: Context) {
                     appendLog(3, "KT", "Native openAndInspect 失败: ${result.error}")
                     NativeUsbAudioBridge.close(restoreUnityVolume = false)
                     runCatching { connection.close() }
-                    val errLower = result.error.lowercase()
-                    if (socProfile.vendor == SocVendor.XRING &&
-                        (errLower.contains("no_device") || errLower.contains("-4") || errLower.contains("io") || errLower.contains("detach"))
-                    ) {
-                        xringAdspCircuitBreakerTripped = true
-                        xringDirectOverrideUnlocked = false
-                        _xringDirectOverrideActive.value = false
-                        _xringHubDisclaimerActive.value = false
-                        appendLog(3, "XRING-GUARD", "玄戒 USB 接管触发总线复位 (${result.error}) -> 已自动触发防死机熔断重新上锁！")
-                        _connectionState.value = DacConnectionState.BlockedBySoc(
-                            displayName = name,
-                            vidPid = vidPid,
-                            topologyDetail = "adsp_reset_detected (${result.error})",
-                            circuitBreakerTripped = true
-                        )
-                    } else {
-                        _connectionState.value = DacConnectionState.Error(result.error)
-                    }
+                    _connectionState.value = DacConnectionState.Error(result.error)
                 }
             }
         }
@@ -1491,16 +1479,22 @@ class RootDacManager(context: Context) {
         }
     }
 
-    fun disconnect(reason: String = "用户主动释放") {
+    fun disconnect(
+        reason: String = "用户主动释放",
+        restoreXringStockAdsp: Boolean = (socProfile.vendor == SocVendor.XRING)
+    ) {
         scope.launch {
-            disconnectInternal(reason)
+            disconnectInternal(reason, restoreXringStockAdsp = restoreXringStockAdsp)
             _connectionState.value = DacConnectionState.Disconnected
             _telemetry.value = StreamTelemetry()
             refreshDevices()
         }
     }
 
-    private suspend fun disconnectInternal(reason: String) {
+    private suspend fun disconnectInternal(
+        reason: String,
+        restoreXringStockAdsp: Boolean = false
+    ) {
         stopRootLoopbackBridgeInternal(updateServiceNotification = false, pauseMedia = true)
         telemetryJob?.cancel()
         telemetryJob = null
@@ -1508,6 +1502,10 @@ class RootDacManager(context: Context) {
         val session = activeSession ?: return
         activeSession = null
         appendLog(1, "KT", "正在安全释放 USB DAC ($reason): 30ms 总线静默 -> Alt#0 -> 0.00 dB -> 渐进归还系统驱动...")
+
+        if (restoreXringStockAdsp && socProfile.vendor == SocVendor.XRING) {
+            xringBypassHelper.restoreStockAdspMode(reason)
+        }
 
         NativeUsbAudioBridge.close(restoreUnityVolume = true)
         runCatching { session.connection.close() }

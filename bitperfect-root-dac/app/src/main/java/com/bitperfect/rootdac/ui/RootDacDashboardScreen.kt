@@ -8,6 +8,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -67,8 +69,11 @@ import com.bitperfect.rootdac.i18n.LanguagePref
 import com.bitperfect.rootdac.i18n.RootDacStrings
 import com.bitperfect.rootdac.nativebridge.StreamTelemetry
 import com.bitperfect.rootdac.platform.SocCompatibilityProfile
+import com.bitperfect.rootdac.platform.SocVendor
 import com.bitperfect.rootdac.root.RemoteSubmixProfile
 import com.bitperfect.rootdac.root.SnifferStatus
+import com.bitperfect.rootdac.root.XringBypassState
+import com.bitperfect.rootdac.root.XringBypassStatus
 import com.bitperfect.rootdac.usb.CaptureScopeMode
 import com.bitperfect.rootdac.usb.DacConnectionState
 import com.bitperfect.rootdac.usb.DiscoveredUsbAudioDevice
@@ -76,7 +81,6 @@ import com.bitperfect.rootdac.usb.LogEntry
 import com.bitperfect.rootdac.usb.RootCaptureEngineMode
 import com.bitperfect.rootdac.usb.RootLoopbackBridgeState
 import com.bitperfect.rootdac.usb.SineTestPreset
-import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
 // Unified Deep Ocean Obsidian + Glacier Cyan + Mint Emerald Hi-Fi Palette
@@ -120,11 +124,9 @@ fun RootDacDashboardScreen(
     languagePref: LanguagePref,
     socProfile: SocCompatibilityProfile,
     remoteSubmixProfile: RemoteSubmixProfile?,
+    xringBypassStatus: XringBypassStatus,
     isRootGranted: Boolean?,
     isBatteryOptIgnored: Boolean,
-    xringHubDisclaimerActive: Boolean,
-    xringHubDisclaimerAccepted: Boolean,
-    xringDirectOverrideActive: Boolean,
     devices: List<DiscoveredUsbAudioDevice>,
     connectionState: DacConnectionState,
     telemetry: StreamTelemetry,
@@ -152,8 +154,6 @@ fun RootDacDashboardScreen(
     onRefreshInstalledApps: () -> Unit,
     onOpenPreferredPlayer: () -> Unit,
     onRequestBatteryOptExemption: () -> Unit,
-    onAcceptXringHubDisclaimer: () -> Unit,
-    onUnlockXringDirectForTesting: () -> Unit,
     onConnectDevice: (DiscoveredUsbAudioDevice) -> Unit,
     onDisconnect: () -> Unit,
     onStartRootBridge: () -> Unit,
@@ -171,16 +171,6 @@ fun RootDacDashboardScreen(
 ) {
     var activeTab by remember { mutableIntStateOf(0) }
     var showAppPickerDialog by remember { mutableStateOf(false) }
-    var showXringDirectUnlockDialog by remember { mutableStateOf(false) }
-    var pendingHubAction by remember { mutableStateOf<(() -> Unit)?>(null) }
-
-    fun runWithXringHubDisclaimer(action: () -> Unit) {
-        if (xringHubDisclaimerActive && !xringHubDisclaimerAccepted) {
-            pendingHubAction = action
-        } else {
-            action()
-        }
-    }
 
     Box(
         modifier = Modifier
@@ -198,6 +188,7 @@ fun RootDacDashboardScreen(
                     s = strings,
                     socProfile = socProfile,
                     remoteSubmixProfile = remoteSubmixProfile,
+                    xringBypassStatus = xringBypassStatus,
                     snifferStatus = snifferStatus,
                     isRootGranted = isRootGranted,
                     connectionState = connectionState,
@@ -210,16 +201,6 @@ fun RootDacDashboardScreen(
             if (isRootGranted == false) {
                 item {
                     NoRootAlertBanner(s = strings)
-                }
-            }
-
-            if (xringDirectOverrideActive) {
-                item {
-                    XringDirectOverrideBanner(s = strings)
-                }
-            } else if (xringHubDisclaimerActive) {
-                item {
-                    XringHubDisclaimerBanner(s = strings)
                 }
             }
 
@@ -239,8 +220,7 @@ fun RootDacDashboardScreen(
                     connectionState = connectionState,
                     bridgeActive = bridgeState.active,
                     onRefreshDevices = onRefreshDevices,
-                    onConnectDevice = { dev -> runWithXringHubDisclaimer { onConnectDevice(dev) } },
-                    onRequestXringDirectUnlock = { showXringDirectUnlockDialog = true },
+                    onConnectDevice = onConnectDevice,
                     onDisconnect = onDisconnect
                 )
             }
@@ -276,7 +256,7 @@ fun RootDacDashboardScreen(
                             if (installedApps.isEmpty()) onRefreshInstalledApps()
                             showAppPickerDialog = true
                         } else {
-                            runWithXringHubDisclaimer(onStartRootBridge)
+                            onStartRootBridge()
                         }
                     },
                     onStopBridge = onStopRootBridge,
@@ -311,6 +291,7 @@ fun RootDacDashboardScreen(
                     languagePref = languagePref,
                     socProfile = socProfile,
                     remoteSubmixProfile = remoteSubmixProfile,
+                    xringBypassStatus = xringBypassStatus,
                     onSelectLanguagePref = onSelectLanguagePref,
                     activeTab = activeTab,
                     onSelectTab = { activeTab = it },
@@ -322,8 +303,8 @@ fun RootDacDashboardScreen(
                     onCopyLogs = onCopyLogs,
                     onDumpSnapshot = onDumpSnifferSnapshot,
                     onClearLogs = onClearLogs,
-                    onToggleSineTest = { runWithXringHubDisclaimer(onToggleSineTest) },
-                    onSelectSinePreset = { preset -> runWithXringHubDisclaimer { onSelectSinePreset(preset) } },
+                    onToggleSineTest = onToggleSineTest,
+                    onSelectSinePreset = onSelectSinePreset,
                     onCopyReport = onCopyReport
                 )
             }
@@ -344,37 +325,15 @@ fun RootDacDashboardScreen(
             onDismiss = { showAppPickerDialog = false }
         )
     }
-
-    val pendingAction = pendingHubAction
-    if (pendingAction != null) {
-        XringHubDisclaimerDialog(
-            s = strings,
-            onDismiss = { pendingHubAction = null },
-            onAccept = {
-                pendingHubAction = null
-                onAcceptXringHubDisclaimer()
-                pendingAction()
-            }
-        )
-    }
-
-    if (showXringDirectUnlockDialog) {
-        XringDirectUnlockDialog(
-            s = strings,
-            onDismiss = { showXringDirectUnlockDialog = false },
-            onConfirmUnlock = {
-                showXringDirectUnlockDialog = false
-                onUnlockXringDirectForTesting()
-            }
-        )
-    }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun HeaderSection(
     s: RootDacStrings,
     socProfile: SocCompatibilityProfile,
     remoteSubmixProfile: RemoteSubmixProfile?,
+    xringBypassStatus: XringBypassStatus,
     snifferStatus: SnifferStatus,
     isRootGranted: Boolean?,
     connectionState: DacConnectionState,
@@ -385,8 +344,6 @@ private fun HeaderSection(
     val (badgeText, badgeDot, badgeBg, badgeBorder) = when {
         isRootGranted == false ->
             Quad(s.badgeNoRoot, CoralDanger, CoralDimBg, CoralBorder)
-        connectionState is DacConnectionState.BlockedBySoc ->
-            Quad(s.badgeBlocked, CoralDanger, CoralDimBg, CoralBorder)
         bridgeState.active && telemetry.streaming ->
             Quad(s.badgeStreaming, EmeraldLive, EmeraldDimBg, EmeraldBorder)
         bridgeState.active ->
@@ -475,11 +432,11 @@ private fun HeaderSection(
             style = TightTextStyle
         )
 
-        // Compact Universal SoC + RT Kernel / r_submix Capability Pill Row
-        Row(
+        // Wrap-Safe Universal SoC + XRING ADSP Bypass + RT Kernel Capability Pill Row
+        FlowRow(
             modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp)
         ) {
             Box(
                 modifier = Modifier
@@ -495,6 +452,28 @@ private fun HeaderSection(
                     fontWeight = FontWeight.Medium,
                     style = TightTextStyle
                 )
+            }
+
+            if (socProfile.vendor == SocVendor.XRING &&
+                (xringBypassStatus.state == XringBypassState.ARMED ||
+                    xringBypassStatus.state == XringBypassState.RELEASING_ADSP)
+            ) {
+                val isArmed = xringBypassStatus.state == XringBypassState.ARMED
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (isArmed) EmeraldDimBg else CyanDimBg)
+                        .border(1.dp, if (isArmed) EmeraldBorder else CyanBorder, RoundedCornerShape(8.dp))
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                ) {
+                    Text(
+                        text = if (isArmed) s.xringBypassArmedPill else s.xringBypassReleasingPill,
+                        color = if (isArmed) EmeraldLive else CyanPrimary,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        style = TightTextStyle
+                    )
+                }
             }
 
             if (snifferStatus.isoSchedFifoActive) {
@@ -555,273 +534,6 @@ private fun NoRootAlertBanner(s: RootDacStrings) {
 }
 
 @Composable
-private fun XringDirectOverrideBanner(s: RootDacStrings) {
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .background(CoralDimBg)
-            .border(1.5.dp, CoralDanger, RoundedCornerShape(14.dp))
-            .padding(horizontal = 12.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp)
-    ) {
-        Text(
-            text = s.xringDirectBannerTitle,
-            color = CoralDanger,
-            fontSize = 12.5.sp,
-            fontWeight = FontWeight.Bold,
-            lineHeight = 17.sp,
-            style = TightTextStyle
-        )
-        Text(
-            text = s.xringDirectBannerBody,
-            color = TextPrimary,
-            fontSize = 11.sp,
-            lineHeight = 16.sp,
-            style = TightTextStyle
-        )
-    }
-}
-
-@Composable
-private fun XringDirectUnlockDialog(
-    s: RootDacStrings,
-    onDismiss: () -> Unit,
-    onConfirmUnlock: () -> Unit
-) {
-    var riskChecked by remember { mutableStateOf(false) }
-    var countdownSec by remember { mutableIntStateOf(3) }
-
-    LaunchedEffect(Unit) {
-        while (countdownSec > 0) {
-            delay(1000L)
-            countdownSec -= 1
-        }
-    }
-
-    val canConfirm = riskChecked && countdownSec == 0
-    val confirmLabel = when {
-        countdownSec > 0 -> s.xringDirectDialogWaitBtn(countdownSec)
-        !riskChecked -> s.xringDirectDialogCheckFirstBtn
-        else -> s.xringDirectDialogConfirmBtn
-    }
-
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false)
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth(0.93f)
-                .clip(RoundedCornerShape(18.dp))
-                .background(CardBg)
-                .border(1.5.dp, CoralDanger, RoundedCornerShape(18.dp))
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(CoralDimBg)
-                    .border(1.dp, CoralBorder, RoundedCornerShape(10.dp))
-                    .padding(horizontal = 12.dp, vertical = 8.dp)
-            ) {
-                Text(
-                    text = s.xringDirectDialogTitle,
-                    color = CoralDanger,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold,
-                    lineHeight = 20.sp,
-                    style = TightTextStyle
-                )
-            }
-
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(TileBg)
-                    .border(1.dp, CoralBorder.copy(alpha = 0.75f), RoundedCornerShape(12.dp))
-                    .padding(12.dp)
-            ) {
-                Text(
-                    text = s.xringDirectDialogBody,
-                    color = TextPrimary,
-                    fontSize = 12.sp,
-                    lineHeight = 18.sp,
-                    style = TightTextStyle
-                )
-            }
-
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(if (riskChecked) CoralDimBg else TileBg)
-                    .border(
-                        width = 1.dp,
-                        color = if (riskChecked) CoralDanger else CoralBorder,
-                        shape = RoundedCornerShape(12.dp)
-                    )
-                    .clickable { riskChecked = !riskChecked }
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(20.dp)
-                        .clip(RoundedCornerShape(5.dp))
-                        .background(if (riskChecked) CoralDanger else BgObsidian)
-                        .border(
-                            width = 1.5.dp,
-                            color = if (riskChecked) CoralDanger else TextMuted,
-                            shape = RoundedCornerShape(5.dp)
-                        ),
-                    contentAlignment = Alignment.Center
-                ) {
-                    if (riskChecked) {
-                        Text(
-                            text = "✓",
-                            color = BgObsidian,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Bold,
-                            style = TightTextStyle
-                        )
-                    }
-                }
-                Text(
-                    text = s.xringDirectDialogCheckbox,
-                    color = if (riskChecked) TextPrimary else TextSecondary,
-                    fontSize = 11.5.sp,
-                    fontWeight = if (riskChecked) FontWeight.SemiBold else FontWeight.Normal,
-                    lineHeight = 16.sp,
-                    style = TightTextStyle,
-                    modifier = Modifier.weight(1f)
-                )
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                UniformButton(
-                    text = s.xringHubDialogCancel,
-                    onClick = onDismiss,
-                    height = 42.dp,
-                    style = BtnStyle.Ghost,
-                    modifier = Modifier.weight(0.75f)
-                )
-                UniformButton(
-                    text = confirmLabel,
-                    onClick = onConfirmUnlock,
-                    enabled = canConfirm,
-                    height = 42.dp,
-                    style = BtnStyle.Danger,
-                    modifier = Modifier.weight(1.45f)
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun XringHubDisclaimerBanner(s: RootDacStrings) {
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .background(AmberDimBg)
-            .border(1.dp, AmberBorder, RoundedCornerShape(14.dp))
-            .padding(horizontal = 12.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp)
-    ) {
-        Text(
-            text = s.xringHubBannerTitle,
-            color = AmberWarn,
-            fontSize = 12.5.sp,
-            fontWeight = FontWeight.Bold,
-            lineHeight = 17.sp,
-            style = TightTextStyle
-        )
-        Text(
-            text = s.xringHubBannerBody,
-            color = TextSecondary,
-            fontSize = 11.sp,
-            lineHeight = 16.sp,
-            style = TightTextStyle
-        )
-    }
-}
-
-@Composable
-private fun XringHubDisclaimerDialog(
-    s: RootDacStrings,
-    onDismiss: () -> Unit,
-    onAccept: () -> Unit
-) {
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false)
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth(0.92f)
-                .clip(RoundedCornerShape(18.dp))
-                .background(CardBg)
-                .border(1.dp, AmberBorder, RoundedCornerShape(18.dp))
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Text(
-                text = s.xringHubDialogTitle,
-                color = AmberWarn,
-                fontSize = 15.5.sp,
-                fontWeight = FontWeight.Bold,
-                lineHeight = 20.sp,
-                style = TightTextStyle
-            )
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(TileBg)
-                    .border(1.dp, TileBorder, RoundedCornerShape(12.dp))
-                    .padding(12.dp)
-            ) {
-                Text(
-                    text = s.xringHubDialogBody,
-                    color = TextPrimary,
-                    fontSize = 12.sp,
-                    lineHeight = 18.sp,
-                    style = TightTextStyle
-                )
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                UniformButton(
-                    text = s.xringHubDialogCancel,
-                    onClick = onDismiss,
-                    height = 40.dp,
-                    style = BtnStyle.Ghost,
-                    modifier = Modifier.weight(0.85f)
-                )
-                UniformButton(
-                    text = s.xringHubDialogAccept,
-                    onClick = onAccept,
-                    height = 40.dp,
-                    style = BtnStyle.Warning,
-                    modifier = Modifier.weight(1.4f)
-                )
-            }
-        }
-    }
-}
-
-@Composable
 private fun BatteryGuardBanner(
     s: RootDacStrings,
     onRequestExemption: () -> Unit
@@ -874,7 +586,6 @@ private fun UsbHardwareCard(
     bridgeActive: Boolean,
     onRefreshDevices: () -> Unit,
     onConnectDevice: (DiscoveredUsbAudioDevice) -> Unit,
-    onRequestXringDirectUnlock: () -> Unit,
     onDisconnect: () -> Unit
 ) {
     SectionCard {
@@ -887,13 +598,11 @@ private fun UsbHardwareCard(
             val subTag = when (connectionState) {
                 is DacConnectionState.Connected ->
                     "${connectionState.profile.uacVersion} · ${connectionState.profile.vidPidHex}"
-                is DacConnectionState.BlockedBySoc ->
-                    "${s.xringBlockedTag} · ${connectionState.vidPid}"
                 else -> s.usbFoundCount(devices.size)
             }
             Text(
                 text = subTag,
-                color = if (connectionState is DacConnectionState.BlockedBySoc) CoralDanger else TextSecondary,
+                color = TextSecondary,
                 fontSize = 11.sp,
                 fontFamily = FontFamily.Monospace,
                 style = TightTextStyle
@@ -903,68 +612,6 @@ private fun UsbHardwareCard(
         Spacer(modifier = Modifier.height(10.dp))
 
         when (connectionState) {
-            is DacConnectionState.BlockedBySoc -> {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(CoralDimBg)
-                        .border(1.dp, CoralBorder, RoundedCornerShape(12.dp))
-                        .padding(horizontal = 12.dp, vertical = 10.dp)
-                ) {
-                    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                        Text(
-                            text = s.xringBlockedTitle,
-                            color = CoralDanger,
-                            fontSize = 13.5.sp,
-                            fontWeight = FontWeight.Bold,
-                            lineHeight = 18.sp,
-                            style = TightTextStyle
-                        )
-                        Text(
-                            text = "${connectionState.displayName} (${connectionState.vidPid}) · ${connectionState.topologyDetail}",
-                            color = TextPrimary,
-                            fontSize = 11.sp,
-                            fontFamily = FontFamily.Monospace,
-                            lineHeight = 15.sp,
-                            style = TightTextStyle
-                        )
-                        Text(
-                            text = if (connectionState.circuitBreakerTripped) {
-                                s.xringBlockedBreakerBody
-                            } else {
-                                s.xringBlockedBody
-                            },
-                            color = TextSecondary,
-                            fontSize = 11.5.sp,
-                            lineHeight = 16.5.sp,
-                            style = TightTextStyle
-                        )
-                    }
-                }
-                Spacer(modifier = Modifier.height(10.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    UniformButton(
-                        text = s.btnScanUsb,
-                        onClick = onRefreshDevices,
-                        height = 38.dp,
-                        style = BtnStyle.Secondary,
-                        modifier = Modifier.weight(0.9f)
-                    )
-                    UniformButton(
-                        text = s.btnXringHighRiskUnlock,
-                        onClick = onRequestXringDirectUnlock,
-                        enabled = true,
-                        height = 38.dp,
-                        style = BtnStyle.Danger,
-                        modifier = Modifier.weight(1.3f)
-                    )
-                }
-            }
-
             is DacConnectionState.Connected -> {
                 val p = connectionState.profile
                 val maxRateKhz = "%.1f".format((p.allSupportedSampleRates.maxOrNull() ?: 192000) / 1000.0)
@@ -1029,7 +676,10 @@ private fun UsbHardwareCard(
                         .border(1.dp, TileBorder, RoundedCornerShape(12.dp))
                         .padding(horizontal = 12.dp, vertical = 10.dp)
                 ) {
-                    if (firstDev != null) {
+                    if (firstDev != null && connectionState !is DacConnectionState.Connecting &&
+                        connectionState !is DacConnectionState.RequestingPermission &&
+                        connectionState !is DacConnectionState.Error
+                    ) {
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text(
                                 text = firstDev.displayName,
@@ -1075,19 +725,12 @@ private fun UsbHardwareCard(
                         style = BtnStyle.Secondary,
                         modifier = Modifier.weight(1f)
                     )
-                    val isBlockedFirst = firstDev?.isBlockedDirectXring == true
                     UniformButton(
-                        text = if (isBlockedFirst) s.btnXringHighRiskUnlock else s.btnClaimDac,
-                        onClick = {
-                            if (isBlockedFirst) {
-                                onRequestXringDirectUnlock()
-                            } else {
-                                firstDev?.let(onConnectDevice)
-                            }
-                        },
-                        enabled = firstDev != null,
+                        text = s.btnClaimDac,
+                        onClick = { firstDev?.let(onConnectDevice) },
+                        enabled = firstDev != null && connectionState !is DacConnectionState.Connecting,
                         height = 38.dp,
-                        style = if (isBlockedFirst) BtnStyle.Danger else BtnStyle.Primary,
+                        style = BtnStyle.Primary,
                         modifier = Modifier.weight(1f)
                     )
                 }
@@ -1344,8 +987,7 @@ private fun RootSourceBridgeCard(
         Spacer(modifier = Modifier.height(12.dp))
 
         // Primary Equal-Height 2-Button Action Row (46.dp)
-        val canStart = connectionState is DacConnectionState.Connected ||
-            devices.any { !it.isBlockedDirectXring }
+        val canStart = connectionState is DacConnectionState.Connected || devices.isNotEmpty()
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -2016,6 +1658,7 @@ private fun WorkbenchCard(
     languagePref: LanguagePref,
     socProfile: SocCompatibilityProfile,
     remoteSubmixProfile: RemoteSubmixProfile?,
+    xringBypassStatus: XringBypassStatus,
     onSelectLanguagePref: (LanguagePref) -> Unit,
     activeTab: Int,
     onSelectTab: (Int) -> Unit,
@@ -2226,6 +1869,23 @@ private fun WorkbenchCard(
                         lineHeight = 14.5.sp,
                         style = TightTextStyle
                     )
+                    if (socProfile.vendor == SocVendor.XRING) {
+                        val bypassDesc = when (xringBypassStatus.state) {
+                            XringBypassState.ARMED -> s.xringBypassStateArmed
+                            XringBypassState.RELEASING_ADSP -> s.xringBypassStateReleasing
+                            XringBypassState.RESTORED_STOCK -> s.xringBypassStateRestored
+                            XringBypassState.NO_ROOT -> s.xringBypassStateNoRoot
+                            XringBypassState.UNSUPPORTED -> s.xringBypassStateUnsupported
+                            else -> s.xringBypassStateChecking
+                        }
+                        Text(
+                            text = s.xringBypassDeviceLine(bypassDesc),
+                            color = if (xringBypassStatus.state == XringBypassState.ARMED) EmeraldLive else CyanPrimary,
+                            fontSize = 10.5.sp,
+                            lineHeight = 14.5.sp,
+                            style = TightTextStyle
+                        )
+                    }
                 }
 
                 Spacer(modifier = Modifier.height(12.dp))

@@ -24,14 +24,11 @@ data class UsbTopologyInfo(
 )
 
 /**
- * Zero-Root USB connection topology detector.
+ * USB connection topology detector (Direct Root Port vs External USB Hub).
  *
- * Used primarily on Xiaomi XRING O1 (玄戒 O1) devices where the kernel `xring_usb_adsp_v1.ko`
- * driver hijacks direct-plugged USB audio devices into ADSP Host Mode (disabling ARM xHCI IRQs),
- * causing infinite USB permission popups and high risk of system freeze when any non-root app
- * detaches IF#0. Devices plugged behind an external USB Hub bypass ADSP offload, so distinguishing
- * DIRECT_ROOT_PORT vs VIA_USB_HUB lets us hard-block direct USB while permitting Hub mode with an
- * explicit stability & audio-quality disclaimer.
+ * Used on Xiaomi XRING (玄戒 O1+) so Root ADSP bypass knows whether a DAC is directly plugged
+ * into the USB-C root port (managed by `XringAdspBypassHelper` via debugfs `audio_debug/audio_usb`)
+ * or connected downstream of an external USB Hub (which already stays on ARM xHCI natively).
  */
 object UsbTopologyDetector {
 
@@ -194,35 +191,6 @@ object UsbTopologyDetector {
                 detail = "unresolved (${device.deviceName})"
             )
         }
-    }
-
-    /**
-     * Fail-closed XRING direct-USB protection policy:
-     * On Xiaomi XRING devices, direct-plugged DACs are locked by default (Hub is allowed with
-     * disclaimer). Users on newer XRING phones / future XRING O3 / newer ROMs can explicitly
-     * unlock direct USB for the current plug session via the high-friction red disclaimer dialog;
-     * if the runtime ADSP-reset circuit breaker trips, it always locks back immediately.
-     */
-    fun isBlockedForXringDirectUsb(
-        socVendor: SocVendor,
-        info: UsbTopologyInfo,
-        circuitBreakerTripped: Boolean,
-        directTestOverrideUnlocked: Boolean = false
-    ): Boolean {
-        if (socVendor != SocVendor.XRING) return false
-        if (circuitBreakerTripped) return true
-        if (directTestOverrideUnlocked) return false
-        return info.topology != UsbConnectionTopology.VIA_USB_HUB
-    }
-
-    fun isXringHubDisclaimerRequired(
-        socVendor: SocVendor,
-        info: UsbTopologyInfo,
-        circuitBreakerTripped: Boolean
-    ): Boolean {
-        if (socVendor != SocVendor.XRING) return false
-        if (circuitBreakerTripped) return false
-        return info.topology == UsbConnectionTopology.VIA_USB_HUB
     }
 
     private fun parseBusAndDevNum(deviceName: String?): Pair<Int, Int> {

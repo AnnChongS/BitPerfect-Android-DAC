@@ -70,11 +70,15 @@ class MainActivity : ComponentActivity() {
         AppLanguageManager.init(this)
         requestNotificationPermissionIfNeeded()
 
+        rootDacManager = (application as BitPerfectRootApp).rootDacManager
+
         Shell.getShell { shell ->
             isRootGranted = shell.isRoot
+            if (shell.isRoot) {
+                rootDacManager.onRootAccessConfirmed()
+            }
         }
 
-        rootDacManager = (application as BitPerfectRootApp).rootDacManager
         refreshBatteryOptStatus()
 
         setContent {
@@ -84,11 +88,9 @@ class MainActivity : ComponentActivity() {
                 val strings = if (isZh) ZhRootDacStrings else EnRootDacStrings
 
                 val remoteSubmixProfile by rootDacManager.remoteSubmixProfile.collectAsState()
+                val xringBypassStatus by rootDacManager.xringBypassStatus.collectAsState()
                 val devices by rootDacManager.discoveredDevices.collectAsState()
                 val connectionState by rootDacManager.connectionState.collectAsState()
-                val xringHubDisclaimerActive by rootDacManager.xringHubDisclaimerActive.collectAsState()
-                val xringHubDisclaimerAccepted by rootDacManager.xringHubDisclaimerAccepted.collectAsState()
-                val xringDirectOverrideActive by rootDacManager.xringDirectOverrideActive.collectAsState()
                 val telemetry by rootDacManager.telemetry.collectAsState()
                 val bridgeState by rootDacManager.bridgeState.collectAsState()
                 val engineMode by rootDacManager.engineMode.collectAsState()
@@ -120,11 +122,9 @@ class MainActivity : ComponentActivity() {
                     languagePref = languagePref,
                     socProfile = rootDacManager.socProfile,
                     remoteSubmixProfile = remoteSubmixProfile,
+                    xringBypassStatus = xringBypassStatus,
                     isRootGranted = isRootGranted,
                     isBatteryOptIgnored = isBatteryOptIgnored,
-                    xringHubDisclaimerActive = xringHubDisclaimerActive,
-                    xringHubDisclaimerAccepted = xringHubDisclaimerAccepted,
-                    xringDirectOverrideActive = xringDirectOverrideActive,
                     devices = devices,
                     connectionState = connectionState,
                     telemetry = telemetry,
@@ -152,8 +152,6 @@ class MainActivity : ComponentActivity() {
                     onRefreshInstalledApps = { rootDacManager.refreshInstalledApps() },
                     onOpenPreferredPlayer = { openPreferredPlayerApp() },
                     onRequestBatteryOptExemption = { requestIgnoreBatteryOptimizations() },
-                    onAcceptXringHubDisclaimer = { rootDacManager.acceptXringHubDisclaimer() },
-                    onUnlockXringDirectForTesting = { rootDacManager.unlockXringDirectForTesting() },
                     onConnectDevice = { rootDacManager.requestConnect(it.device) },
                     onDisconnect = { rootDacManager.disconnect() },
                     onStartRootBridge = { rootDacManager.startRootLoopbackBridge() },
@@ -191,6 +189,14 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         refreshBatteryOptStatus()
+        if (isRootGranted != true) {
+            Shell.getShell { shell ->
+                isRootGranted = shell.isRoot
+                if (shell.isRoot) {
+                    rootDacManager.onRootAccessConfirmed()
+                }
+            }
+        }
     }
 
     private fun openPreferredPlayerApp() {
