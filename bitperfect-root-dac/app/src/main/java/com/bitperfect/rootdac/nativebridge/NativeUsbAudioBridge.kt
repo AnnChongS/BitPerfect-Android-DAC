@@ -298,8 +298,17 @@ object NativeUsbAudioBridge {
         return parseSimpleOkResponse(nativeSetHardwareVolumeDb(db))
     }
 
+    @Volatile
+    private var cachedTargetBufferMs: Int = 300
+
     fun setBufferDurationMs(bufferMs: Int) {
-        nativeSetBufferDurationMs(bufferMs)
+        val clamped = bufferMs.coerceIn(60, 600)
+        cachedTargetBufferMs = clamped
+        nativeSetBufferDurationMs(clamped)
+    }
+
+    fun getTargetBufferMs(): Int {
+        return cachedTargetBufferMs
     }
 
     fun getBufferedDurationMs(): Double {

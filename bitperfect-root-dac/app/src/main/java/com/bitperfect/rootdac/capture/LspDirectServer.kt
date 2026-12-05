@@ -1,6 +1,7 @@
 package com.bitperfect.rootdac.capture
 
 import android.os.Process
+import android.os.SystemClock
 import com.bitperfect.rootdac.nativebridge.NativeUsbAudioBridge
 import com.bitperfect.rootdac.xposed.AppleMusicAudioTrackHook
 import kotlinx.coroutines.CoroutineScope
@@ -202,6 +203,7 @@ class LspDirectServer(
         val heapReadBuf = ByteArray(DIRECT_BUF_BYTES)
         var framesCounter = 0L
         var warnedMultichannel = false
+        var lastHealthLogMs = SystemClock.elapsedRealtime()
 
         try {
             val input = DataInputStream(BufferedInputStream(socket.getInputStream(), 131072))
@@ -367,11 +369,13 @@ class LspDirectServer(
                             if (wholeFrames <= 0) continue
                             val validBytes = wholeFrames * stereoFrameBytes
 
-                            // Zero-allocation 20ns primitive JNI check: smooth TCP flow control
+                            // Zero-allocation 20ns primitive JNI check: dynamic TCP backpressure tied to user buffer preset
+                            val targetMs = NativeUsbAudioBridge.getTargetBufferMs().coerceIn(60, 600)
+                            val throttleCeilingMs = (targetMs + 300).coerceIn(460, 880).toDouble()
                             var guardSpins = 0
                             while (running.get() && guardSpins < 30) {
                                 val bufMs = NativeUsbAudioBridge.getBufferedDurationMs()
-                                if (bufMs < 1100.0) break
+                                if (bufMs < throttleCeilingMs) break
                                 Thread.sleep(4L)
                                 guardSpins++
                             }
@@ -386,6 +390,21 @@ class LspDirectServer(
                                 captureFormatCode = formatCode
                             )
                             framesCounter += wholeFrames
+                        }
+
+                        val nowElapMs = SystemClock.elapsedRealtime()
+                        if (nowElapMs - lastHealthLogMs >= 15_000L) {
+                            lastHealthLogMs = nowElapMs
+                            val tel = NativeUsbAudioBridge.getTelemetry()
+                            if (tel.streaming) {
+                                onLog(
+                                    1,
+                                    "[LSP-HEALTH] SPSC=${"%.1f".format(tel.bufferedMs)}/${tel.targetBufferMs}ms " +
+                                        "(min=${"%.1f".format(tel.minBufferedMs)}ms) | " +
+                                        "USB(pkts=${tel.packetsSubmitted}, err=${tel.transferErrors}, underrun=${tel.underruns}, maxGap=${"%.1f".format(tel.maxUsbGapMs)}ms) | " +
+                                        "drift(+${tel.driftInsertedFrames}/-${tel.driftDroppedFrames}) | peak=${"%.1f".format(tel.peakDbfs)}dBFS"
+                                )
+                            }
                         }
 
                         if ((framesCounter and 0x7FFFL) == 0L) {

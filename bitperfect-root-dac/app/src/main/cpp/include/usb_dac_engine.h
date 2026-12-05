@@ -69,8 +69,8 @@ public:
     // drains in-flight URBs in ~4ms, resets SPSC ring buffer, and re-arms pre-fill gate).
     void flushCaptureBuffer();
 
-    // Enables generous SPSC burst headroom (up to +900ms inside 4MB ring buffer) when receiving
-    // in-process AudioTrack startup bursts via LSPosed Direct mode.
+    // Enables burst-friendly SPSC headroom (deadband up to target + 160ms, hard ceiling target + 360ms)
+    // when receiving in-process AudioTrack startup bursts via LSPosed Direct mode.
     void setDirectBurstMode(bool enabled) {
         directBurstMode_.store(enabled, std::memory_order_release);
     }
@@ -152,6 +152,12 @@ private:
 
     void sineProducerLoop(uint32_t sampleRate, uac::PcmFormat fmt, uint8_t channels);
     size_t computeTargetBufferBytes(uint32_t sampleRate, size_t frameBytes) const;
+    size_t computeHardMaxBufferBytes(
+        uint32_t sampleRate,
+        size_t frameBytes,
+        size_t targetBytes,
+        bool burstMode
+    ) const;
 
     mutable std::mutex mutex_;
     libusb_context* ctx_ = nullptr;
@@ -190,7 +196,7 @@ private:
     std::atomic<uint64_t> zeroDropoutBlocks_{0};
     std::atomic<size_t> minSpscBytesSeen_{SIZE_MAX};
     std::atomic<double> peakDbfs_{-120.0};
-    uint32_t driftCooldownBlocks_{0};
+    size_t driftFrameBudget_{0};
     bool prevBlockHadAudio_{false};
 
     std::atomic<int> bufferDurationMs_{300};

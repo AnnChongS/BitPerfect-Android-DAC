@@ -608,22 +608,34 @@ void UsbDacEngine::setBufferDurationMs(int bufferMs) {
     int clamped = std::clamp(bufferMs, 60, 600);
     int prevMs = bufferDurationMs_.exchange(clamped, std::memory_order_relaxed);
     bool toppedUp = false;
+    bool trimmed = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (hardwareConfigured_ && activeSampleRate_ > 0) {
-            size_t fb = pcmFrameBytes(activeAlt_.pcmFormat, activeAlt_.channels);
-            size_t target = computeTargetBufferBytes(activeSampleRate_, fb);
+            const size_t fb = pcmFrameBytes(activeAlt_.pcmFormat, activeAlt_.channels);
+            const size_t target = computeTargetBufferBytes(activeSampleRate_, fb);
+            const bool burst = directBurstMode_.load(std::memory_order_relaxed);
+            const size_t hardMax = computeHardMaxBufferBytes(activeSampleRate_, fb, target, burst);
             captureTargetBytes_.store(target, std::memory_order_relaxed);
             isoStreamer_.updateTargetBufferBytes(target);
-            if (clamped > prevMs && isoStreamer_.isRunning() &&
-                ringBuffer_.availableRead() < (target * 65u) / 100u) {
-                isoStreamer_.requestRebuffer();
-                toppedUp = true;
+            isoStreamer_.updateMaxBufferBytes(hardMax);
+            if (isoStreamer_.isRunning()) {
+                const size_t avail = ringBuffer_.availableRead();
+                if (clamped > prevMs && avail < (target * 65u) / 100u) {
+                    isoStreamer_.requestRebuffer();
+                    toppedUp = true;
+                } else if (clamped < prevMs && avail > (target * 110u) / 100u) {
+                    isoStreamer_.requestTrimToTarget();
+                    trimmed = true;
+                }
             }
         }
     }
     if (toppedUp) {
-        BP_LOGI("SPSC RingBuffer target increased %d -> %d ms (auto-topping cushion to 75%%)",
+        BP_LOGI("SPSC RingBuffer target increased %d -> %d ms (auto-topping cushion)",
+                prevMs, clamped);
+    } else if (trimmed) {
+        BP_LOGI("SPSC RingBuffer target decreased %d -> %d ms (auto-trimming excess latency)",
                 prevMs, clamped);
     } else {
         BP_LOGI("SPSC RingBuffer target duration set to %d ms", clamped);
@@ -639,6 +651,22 @@ size_t UsbDacEngine::computeTargetBufferBytes(uint32_t sampleRate, size_t frameB
     bytes = std::min(bytes, maxSafe);
     bytes = (bytes / frameBytes) * frameBytes;
     return std::max(bytes, frameBytes * 256u);
+}
+
+size_t UsbDacEngine::computeHardMaxBufferBytes(
+    uint32_t sampleRate,
+    size_t frameBytes,
+    size_t targetBytes,
+    bool burstMode
+) const {
+    if (sampleRate == 0 || frameBytes == 0 || targetBytes == 0) return 0u;
+    const size_t extraMs = burstMode ? 360u : 90u;
+    const size_t extraBytes =
+        ((static_cast<size_t>(sampleRate) * extraMs) / 1000u) * frameBytes;
+    const size_t maxSafe = (ringBuffer_.capacity() * 3u) / 4u;
+    size_t ceiling = std::min(targetBytes + extraBytes, maxSafe);
+    ceiling = (ceiling / frameBytes) * frameBytes;
+    return std::max(ceiling, targetBytes);
 }
 
 const uac::AudioStreamAltSetting* UsbDacEngine::selectPlaybackAltLocked(
@@ -1013,7 +1041,7 @@ bool UsbDacEngine::prepareCaptureStream(
     zeroDropoutBlocks_.store(0, std::memory_order_relaxed);
     minSpscBytesSeen_.store(SIZE_MAX, std::memory_order_relaxed);
     peakDbfs_.store(-120.0, std::memory_order_relaxed);
-    driftCooldownBlocks_ = 0;
+    driftFrameBudget_ = 0;
     prevBlockHadAudio_ = false;
 
     // 3. Switch DAC AltSetting & ClockSource + read-back verification
@@ -1058,7 +1086,7 @@ void UsbDacEngine::flushCaptureBuffer() {
     ringBuffer_.reset();
     minSpscBytesSeen_.store(SIZE_MAX, std::memory_order_relaxed);
     peakDbfs_.store(-120.0, std::memory_order_relaxed);
-    driftCooldownBlocks_ = 0;
+    driftFrameBudget_ = 0;
     prevBlockHadAudio_ = false;
     if (!alreadyClean) {
         BP_LOGI("Capture SPSC buffer flushed cleanly (DAC clock @ %u Hz kept locked, re-armed pre-fill)",
@@ -1091,87 +1119,145 @@ size_t UsbDacEngine::pushCapturedPcmFrames(const uint8_t* data, size_t frameCoun
     const bool burstMode = directBurstMode_.load(std::memory_order_relaxed);
     const size_t dacFrameBytes = pcmFrameBytes(captureDacFormat_, captureDacChannels_);
 
-    // Dual-clock drift servo:
-    // - In LSPosed Direct mode (burstMode=true), AudioTrack can burst 150-450ms on initial track start
-    //   and then settles into exact 1.000x pacing; widen highWatermark (+900ms) so initial bursts stay
-    //   100% Bit-Perfect (driftAdjust = 0, pure memcpy!).
-    // - In Root Loopback mode (burstMode=false), keep strict [10%, 92%] deadband.
-    int driftAdjust = 0;
+    // Dual-clock drift servo (frame-proportional, 100% Bit-Perfect inside deadband!):
+    //  - Inside [lowWatermark, highWatermark]: driftDir == 0 -> single-pass Bit-Perfect memcpy/pack.
+    //  - LSPosed Direct (burstMode=true): deadband [15% * target, target + 160ms] absorbs normal
+    //    320-371ms Android DeepBuffer startup/steady bursts with ZERO modification, while any
+    //    sustained Speaker-vs-USB clock drift or underrun pile-up past highWatermark is smoothly
+    //    pulled back at ~1.0-2.6 ms/s (inaudible, sample-rate & chunk-size independent!).
+    //  - Root Loopback (burstMode=false): strict [10%, 92%] deadband.
+    int driftDir = 0;
+    size_t driftStrideFrames = 0;
     if (!prefilling && targetBytes > 0 && dacFrameBytes > 0) {
         size_t prevMin = minSpscBytesSeen_.load(std::memory_order_relaxed);
         if (currentAvail < prevMin) {
             minSpscBytesSeen_.store(currentAvail, std::memory_order_relaxed);
         }
         const size_t lowWatermark = burstMode
-            ? ((targetBytes * 25u) / 100u)
+            ? ((targetBytes * 15u) / 100u)
             : ((targetBytes * 10u) / 100u);
         const size_t highWatermark = burstMode
-            ? (targetBytes + (static_cast<size_t>(captureSampleRate_) * 900u / 1000u) * dacFrameBytes)
+            ? (targetBytes + (static_cast<size_t>(captureSampleRate_) * 160u / 1000u) * dacFrameBytes)
             : ((targetBytes * 92u) / 100u);
-        if (driftCooldownBlocks_ > 0) {
-            --driftCooldownBlocks_;
-        } else if (currentAvail < lowWatermark) {
-            driftAdjust = 1;
-            driftCooldownBlocks_ = 10;
-            driftInsertedFrames_.fetch_add(1, std::memory_order_relaxed);
+
+        if (currentAvail < lowWatermark) {
+            driftDir = 1;
+            driftStrideFrames = 2048u; // Gentle +488 ppm (+0.5 ms/s) underrun cushion
         } else if (currentAvail > highWatermark) {
-            driftAdjust = -1;
-            driftCooldownBlocks_ = 10;
-            driftDroppedFrames_.fetch_add(1, std::memory_order_relaxed);
+            driftDir = -1;
+            const size_t excessBytes = currentAvail - highWatermark;
+            const double excessMs = (captureSampleRate_ > 0)
+                ? (1000.0 * static_cast<double>(excessBytes)) /
+                  (static_cast<double>(captureSampleRate_) * static_cast<double>(dacFrameBytes))
+                : 0.0;
+            // Smooth, imperceptible pull-down: ~976 ppm (1.0 ms/s) mild, ~2600 ppm (2.6 ms/s) if >80ms over
+            driftStrideFrames = (excessMs > 80.0) ? 384u : 1024u;
+        } else {
+            driftFrameBudget_ = 0;
         }
     }
 
-    CaptureBlockStats stats{};
-    const size_t outBytes = convertCapturedPcmBlock(
-        data,
-        lenBytes,
-        srcFmt,
-        captureDacFormat_,
-        captureDacChannels_,
-        driftAdjust,
-        captureScratch_,
-        stats
-    );
-    if (outBytes == 0) return 0;
+    size_t totalWritten = 0;
+    double blockPeakLinear = 0.0;
+    uint32_t blockZeroGapRuns = 0;
+    bool blockAllZero = true;
 
-    double dbfs = (stats.peakLinear > 1e-6) ? (20.0 * std::log10(stats.peakLinear)) : -120.0;
+    auto writeConvertedToRing = [&](size_t outBytes) -> size_t {
+        if (outBytes == 0) return 0;
+        size_t bytesToWrite = outBytes;
+        if (!burstMode && !prefilling && targetBytes > 0 && dacFrameBytes > 0) {
+            const size_t liveAvail = ringBuffer_.availableRead();
+            const size_t headroomBytes =
+                (static_cast<size_t>(captureSampleRate_) * 40u / 1000u) * dacFrameBytes;
+            const size_t maxAllowedBytes = targetBytes + headroomBytes;
+            if (liveAvail >= maxAllowedBytes) {
+                return 0;
+            }
+            const size_t room = maxAllowedBytes - liveAvail;
+            if (bytesToWrite > room) {
+                bytesToWrite = (room / dacFrameBytes) * dacFrameBytes;
+                if (bytesToWrite == 0) return 0;
+            }
+        }
+        return ringBuffer_.write(captureScratch_.data(), bytesToWrite);
+    };
+
+    if (driftDir == 0 || driftStrideFrames == 0) {
+        // Fast Bit-Perfect single-pass path (zero slicing, zero frame modification!)
+        CaptureBlockStats stats{};
+        const size_t outBytes = convertCapturedPcmBlock(
+            data,
+            lenBytes,
+            srcFmt,
+            captureDacFormat_,
+            captureDacChannels_,
+            0,
+            captureScratch_,
+            stats
+        );
+        if (outBytes == 0) return 0;
+        blockPeakLinear = stats.peakLinear;
+        blockZeroGapRuns = stats.zeroGapRuns;
+        blockAllZero = stats.allZeroBlock;
+        totalWritten = writeConvertedToRing(outBytes);
+    } else {
+        // Outside deadband: slice into frame-proportional steps so even huge 371ms ExoPlayer
+        // bursts pull latency back smoothly at a constant ppm regardless of chunk size or sample rate.
+        size_t offsetFrames = 0;
+        while (offsetFrames < frameCount) {
+            const size_t sliceFrames = std::min(frameCount - offsetFrames, driftStrideFrames);
+            const size_t sliceBytes = sliceFrames * srcFrameBytes;
+            int sliceDrift = 0;
+            driftFrameBudget_ += sliceFrames;
+            if (driftFrameBudget_ >= driftStrideFrames && sliceFrames >= 4u) {
+                driftFrameBudget_ -= driftStrideFrames;
+                sliceDrift = driftDir;
+                if (sliceDrift > 0) {
+                    driftInsertedFrames_.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    driftDroppedFrames_.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+
+            CaptureBlockStats stats{};
+            const size_t outBytes = convertCapturedPcmBlock(
+                data + offsetFrames * srcFrameBytes,
+                sliceBytes,
+                srcFmt,
+                captureDacFormat_,
+                captureDacChannels_,
+                sliceDrift,
+                captureScratch_,
+                stats
+            );
+            if (stats.peakLinear > blockPeakLinear) blockPeakLinear = stats.peakLinear;
+            blockZeroGapRuns += stats.zeroGapRuns;
+            if (!stats.allZeroBlock) blockAllZero = false;
+            if (outBytes > 0) {
+                totalWritten += writeConvertedToRing(outBytes);
+            }
+            offsetFrames += sliceFrames;
+        }
+    }
+
+    double dbfs = (blockPeakLinear > 1e-6) ? (20.0 * std::log10(blockPeakLinear)) : -120.0;
     peakDbfs_.store(dbfs, std::memory_order_relaxed);
 
     // Detect embedded Android r_submix memset(0) silence dropouts (only relevant in Root Loopback mode)
     if (!prefilling && !burstMode) {
-        if (stats.zeroGapRuns > 0 && dbfs > -45.0) {
-            zeroDropoutRuns_.fetch_add(stats.zeroGapRuns, std::memory_order_relaxed);
+        if (blockZeroGapRuns > 0 && dbfs > -45.0) {
+            zeroDropoutRuns_.fetch_add(blockZeroGapRuns, std::memory_order_relaxed);
         }
-        if (stats.allZeroBlock && prevBlockHadAudio_) {
+        if (blockAllZero && prevBlockHadAudio_) {
             zeroDropoutBlocks_.fetch_add(1, std::memory_order_relaxed);
         }
         prevBlockHadAudio_ = (dbfs > -45.0);
     }
 
-    // Producer ceiling guard:
-    // - In LSPosed Direct mode (burstMode=true): TCP backpressure paces the sender in LspDirectServer,
-    //   and our 4MB SPSC buffer holds >3.6s at 192kHz/24-bit, so NEVER silently truncate/drop frames!
-    // - In Root Loopback mode (burstMode=false): cap at targetBytes + 40ms.
-    size_t bytesToWrite = outBytes;
-    if (!burstMode && !prefilling && targetBytes > 0 && dacFrameBytes > 0) {
-        const size_t headroomBytes =
-            (static_cast<size_t>(captureSampleRate_) * 40u / 1000u) * dacFrameBytes;
-        const size_t maxAllowedBytes = targetBytes + headroomBytes;
-        if (currentAvail >= maxAllowedBytes) {
-            return 0;
-        }
-        const size_t room = maxAllowedBytes - currentAvail;
-        if (bytesToWrite > room) {
-            bytesToWrite = (room / dacFrameBytes) * dacFrameBytes;
-            if (bytesToWrite == 0) return 0;
-        }
-    }
-
-    const size_t written = ringBuffer_.write(captureScratch_.data(), bytesToWrite);
-
-    // Pre-fill completion trigger: 75% across all presets (e.g. 225ms for 300ms Hi-Fi default,
-    // 300ms for 400ms deep-buffer mode, 45ms for 60ms rhythm-game mode) so ExoPlayer / HyperOS
-    // DeepBuffer write bursts (up to ~250ms) never scrape 0ms on startup.
+    // Pre-fill completion trigger: 75% across all presets.
+    // In LSPosed Direct mode (>=150ms Hi-Fi presets), arm a clean 90ms USB silent lead-in so
+    // Android's Speaker HAL wakes from standby and starts pacing AudioTrack before USB begins
+    // draining Burst #1 — eliminating startup underruns & rebuffer latency stacking!
     if (prefilling && targetBytes > 0) {
         const size_t prefillThreshold = (targetBytes * 75u) / 100u;
         if (ringBuffer_.availableRead() >= prefillThreshold) {
@@ -1179,10 +1265,18 @@ size_t UsbDacEngine::pushCapturedPcmFrames(const uint8_t* data, size_t frameCoun
             if (captureArmed_.load(std::memory_order_acquire) &&
                 capturePrefilling_.load(std::memory_order_acquire) &&
                 isOpen_ && handle_ && ctx_) {
+                const size_t hardMax = computeHardMaxBufferBytes(
+                    activeSampleRate_, dacFrameBytes, targetBytes, burstMode
+                );
+                const uint32_t settleMs =
+                    (burstMode && bufferDurationMs_.load(std::memory_order_relaxed) >= 150)
+                        ? 90u
+                        : 0u;
                 std::string startErr;
                 if (isoStreamer_.start(
                         ctx_, handle_, profile_.usbSpeed, activeAlt_, activeSampleRate_,
-                        &ringBuffer_, targetBytes, !isQualcommPlatform_, startErr)) {
+                        &ringBuffer_, targetBytes, !isQualcommPlatform_, startErr,
+                        hardMax, settleMs)) {
                     capturePrefilling_.store(false, std::memory_order_release);
                     BP_LOGI("Pre-fill reached %.1f%% (%zu / %zu bytes) -> USB ISO OUT streaming ACTIVE!",
                             100.0 * static_cast<double>(ringBuffer_.availableRead()) /
@@ -1196,7 +1290,7 @@ size_t UsbDacEngine::pushCapturedPcmFrames(const uint8_t* data, size_t frameCoun
         }
     }
 
-    return written;
+    return totalWritten;
 }
 
 void UsbDacEngine::sineProducerLoop(uint32_t sampleRate, uac::PcmFormat fmt, uint8_t channels) {

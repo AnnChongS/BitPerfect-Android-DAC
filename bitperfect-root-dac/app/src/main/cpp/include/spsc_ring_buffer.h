@@ -104,6 +104,20 @@ public:
         return toRead;
     }
 
+    // Consumer-only: wait-free discard of up to `bytes` oldest queued audio (for live trim / latency ceiling)
+    size_t discard(size_t bytes) {
+        if (bytes == 0) return 0;
+
+        const size_t h = head_.load(std::memory_order_acquire);
+        const size_t t = tail_.load(std::memory_order_relaxed);
+        const size_t avail = h - t;
+        const size_t toDiscard = std::min(bytes, avail);
+        if (toDiscard > 0) {
+            tail_.store(t + toDiscard, std::memory_order_release);
+        }
+        return toDiscard;
+    }
+
     uint64_t underrunCount() const { return underrunCount_.load(std::memory_order_relaxed); }
     uint64_t overrunCount() const { return overrunCount_.load(std::memory_order_relaxed); }
 

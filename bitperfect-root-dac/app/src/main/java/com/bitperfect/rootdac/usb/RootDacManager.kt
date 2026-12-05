@@ -1477,7 +1477,7 @@ class RootDacManager(context: Context) {
                         appendLog(
                             2,
                             "C++",
-                            "[UNDERRUN] 检测到 SPSC 缓冲耗尽 (+$delta 次 / 累计=${tel.underruns})，已自动触发静默蓄水恢复至 75% 目标水位 (当前=${"%.1f".format(tel.bufferedMs)}ms)"
+                            "[UNDERRUN] 检测到 SPSC 缓冲耗尽 (+$delta 次 / 累计=${tel.underruns})，已自动触发静默蓄水恢复至安全水位 (当前=${"%.1f".format(tel.bufferedMs)}ms)"
                         )
                     }
                 }

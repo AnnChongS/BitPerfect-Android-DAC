@@ -67,7 +67,9 @@ bool UsbIsoStreamer::start(
     SpscRingBuffer* ringBuffer,
     size_t targetBufferBytes,
     bool conservativeXhciRing,
-    std::string& outError
+    std::string& outError,
+    size_t maxBufferBytes,
+    uint32_t initialSettleMs
 ) {
     stop();
 
@@ -88,6 +90,7 @@ bool UsbIsoStreamer::start(
     sampleRate_ = sampleRate;
     ringBuffer_ = ringBuffer;
     targetBufferBytes_.store(targetBufferBytes, std::memory_order_relaxed);
+    maxBufferBytes_.store(maxBufferBytes, std::memory_order_relaxed);
     firstOutCbLogged_ = false;
 
     // Enable explicit async feedback ONLY when endpoint is Async + has explicit Feedback EP
@@ -150,16 +153,21 @@ bool UsbIsoStreamer::start(
     transferErrors_.store(0, std::memory_order_relaxed);
     isoPacketErrors_.store(0, std::memory_order_relaxed);
     isoUnderruns_.store(0, std::memory_order_relaxed);
+    latencyTrimCount_.store(0, std::memory_order_relaxed);
     maxCallbackGapUs_.store(0, std::memory_order_relaxed);
     lastOutCallbackNs_ = 0;
     inFlightCount_.store(0, std::memory_order_relaxed);
     rebuildingBuffer_.store(false, std::memory_order_relaxed);
     rebufferRequested_.store(false, std::memory_order_relaxed);
+    trimRequested_.store(false, std::memory_order_relaxed);
+    initialLeadInPackets_ = (pacer_.intervalsPerSec() * initialSettleMs) / 1000u;
+    fadeInFramesTotal_ = 0;
+    fadeInFramesRemaining_ = 0;
     stopRequested_.store(false, std::memory_order_release);
     running_.store(true, std::memory_order_release);
 
     BP_LOGI("Starting USB ISO streamer: rate=%uHz fmt=%s (%uB/frame) sync=%s fb=%s "
-            "intervals=%u/s urbs=%d pkts/urb=%d maxPkt=%uB xhciSafe=%s",
+            "intervals=%u/s urbs=%d pkts/urb=%d maxPkt=%uB xhciSafe=%s settle=%ums",
             sampleRate_,
             uac::pcmFormatToString(alt.pcmFormat),
             frameBytes_,
@@ -169,7 +177,8 @@ bool UsbIsoStreamer::start(
             activeOutUrbs_,
             numIsoPacketsPerUrb_,
             alt.maxPacketBytesPerInterval,
-            conservativeXhciRing ? "ON" : "OFF");
+            conservativeXhciRing ? "ON" : "OFF",
+            initialSettleMs);
 
     eventThread_ = std::thread(&UsbIsoStreamer::eventLoopThread, this);
     return true;
@@ -334,12 +343,82 @@ void UsbIsoStreamer::eventLoopThread() {
 
     isoThreadTid_.store(0, std::memory_order_release);
     running_.store(false, std::memory_order_release);
-    BP_LOGI("USB ISO streamer stopped (packets=%llu, xferErr=%llu, isoPktErr=%llu, underruns=%llu, maxCbGap=%.2fms)",
+    BP_LOGI("USB ISO streamer stopped (packets=%llu, xferErr=%llu, isoPktErr=%llu, underruns=%llu, trims=%llu, maxCbGap=%.2fms)",
             static_cast<unsigned long long>(packetsSubmitted_.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(transferErrors_.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(isoPacketErrors_.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(isoUnderruns_.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(latencyTrimCount_.load(std::memory_order_relaxed)),
             static_cast<double>(maxCallbackGapUs_.load(std::memory_order_relaxed)) / 1000.0);
+}
+
+void UsbIsoStreamer::applyFadeInPlace(uint8_t* pcm, size_t bytes) {
+    if (!pcm || bytes == 0 || fadeInFramesRemaining_ == 0 || fadeInFramesTotal_ == 0 || frameBytes_ == 0) {
+        return;
+    }
+    const size_t frames = bytes / frameBytes_;
+    const uint8_t channels = activeAlt_.channels > 0 ? activeAlt_.channels : 2u;
+    const size_t bps = frameBytes_ / channels;
+    const double invTotal = 1.0 / static_cast<double>(fadeInFramesTotal_);
+
+    for (size_t f = 0; f < frames && fadeInFramesRemaining_ > 0; ++f) {
+        const uint32_t done = fadeInFramesTotal_ - fadeInFramesRemaining_;
+        const double gain = static_cast<double>(done) * invTotal;
+        uint8_t* fp = pcm + f * frameBytes_;
+        for (uint8_t ch = 0; ch < channels; ++ch) {
+            uint8_t* sp = fp + ch * bps;
+            switch (activeAlt_.pcmFormat) {
+                case uac::PcmFormat::S16_LE: {
+                    int16_t s = static_cast<int16_t>(static_cast<uint16_t>(sp[0]) |
+                                                     (static_cast<uint16_t>(sp[1]) << 8));
+                    int16_t out = static_cast<int16_t>(static_cast<double>(s) * gain);
+                    sp[0] = static_cast<uint8_t>(static_cast<uint16_t>(out) & 0xFFu);
+                    sp[1] = static_cast<uint8_t>((static_cast<uint16_t>(out) >> 8) & 0xFFu);
+                    break;
+                }
+                case uac::PcmFormat::S24_3LE: {
+                    int32_t s = static_cast<int32_t>(
+                        static_cast<uint32_t>(sp[0]) |
+                        (static_cast<uint32_t>(sp[1]) << 8) |
+                        (static_cast<uint32_t>(sp[2]) << 16)
+                    );
+                    if (s & 0x800000) s |= ~0xFFFFFF;
+                    int32_t out = static_cast<int32_t>(static_cast<double>(s) * gain);
+                    uint32_t u = static_cast<uint32_t>(out);
+                    sp[0] = static_cast<uint8_t>(u & 0xFFu);
+                    sp[1] = static_cast<uint8_t>((u >> 8) & 0xFFu);
+                    sp[2] = static_cast<uint8_t>((u >> 16) & 0xFFu);
+                    break;
+                }
+                case uac::PcmFormat::S32_LE:
+                case uac::PcmFormat::S24_LE_32: {
+                    int32_t s = static_cast<int32_t>(
+                        static_cast<uint32_t>(sp[0]) |
+                        (static_cast<uint32_t>(sp[1]) << 8) |
+                        (static_cast<uint32_t>(sp[2]) << 16) |
+                        (static_cast<uint32_t>(sp[3]) << 24)
+                    );
+                    int32_t out = static_cast<int32_t>(static_cast<double>(s) * gain);
+                    uint32_t u = static_cast<uint32_t>(out);
+                    sp[0] = static_cast<uint8_t>(u & 0xFFu);
+                    sp[1] = static_cast<uint8_t>((u >> 8) & 0xFFu);
+                    sp[2] = static_cast<uint8_t>((u >> 16) & 0xFFu);
+                    sp[3] = static_cast<uint8_t>((u >> 24) & 0xFFu);
+                    break;
+                }
+                case uac::PcmFormat::Float32_LE: {
+                    float fl = 0.0f;
+                    std::memcpy(&fl, sp, sizeof(float));
+                    fl = static_cast<float>(static_cast<double>(fl) * gain);
+                    std::memcpy(sp, &fl, sizeof(float));
+                    break;
+                }
+                default:
+                    break;
+            }
+        }
+        --fadeInFramesRemaining_;
+    }
 }
 
 void UsbIsoStreamer::fillAndSubmitOutSlot(TransferSlot* slot) {
@@ -350,16 +429,21 @@ void UsbIsoStreamer::fillAndSubmitOutSlot(TransferSlot* slot) {
     // Self-healing SPSC re-buffer gate (lock-free, zero URB teardown, zero DAC unlock):
     // When the buffer ever depletes (or user raises target buffer duration live), hold USB
     // output on clean digital silence without draining ringBuffer_ until the cushion refills
-    // back to 75% of targetBufferBytes_. Prevents permanent 0ms sawtooth underrun death spirals!
+    // back to 65% of targetBufferBytes_ (capped at 240 ms so recovery never stacks huge latency).
     bool rebuilding = rebuildingBuffer_.load(std::memory_order_relaxed);
     if (rebufferRequested_.exchange(false, std::memory_order_acq_rel)) {
         rebuilding = true;
         rebuildingBuffer_.store(true, std::memory_order_release);
     }
 
+    const size_t target = targetBufferBytes_.load(std::memory_order_relaxed);
     if (rebuilding) {
-        const size_t target = targetBufferBytes_.load(std::memory_order_relaxed);
-        size_t resumeThreshold = (target * 75u) / 100u;
+        size_t resumeThreshold = (target * 65u) / 100u;
+        if (sampleRate_ > 0 && frameBytes_ > 0) {
+            const size_t cap240ms =
+                (static_cast<size_t>(sampleRate_) * 240u / 1000u) * static_cast<size_t>(frameBytes_);
+            resumeThreshold = std::min(resumeThreshold, cap240ms);
+        }
         if (frameBytes_ > 0) {
             resumeThreshold = (resumeThreshold / frameBytes_) * frameBytes_;
         }
@@ -370,6 +454,56 @@ void UsbIsoStreamer::fillAndSubmitOutSlot(TransferSlot* slot) {
         if (ringBuffer_->availableRead() >= resumeThreshold) {
             rebuilding = false;
             rebuildingBuffer_.store(false, std::memory_order_release);
+            fadeInFramesTotal_ = std::clamp<uint32_t>(sampleRate_ / 300u, 32u, 256u);
+            fadeInFramesRemaining_ = fadeInFramesTotal_;
+        }
+    }
+
+    // Consumer-only lock-free anti-pileup & live-buffer-decrease trim:
+    //  1) If the user explicitly lowered the buffer preset live (e.g. 400 -> 150 ms), discard
+    //     excess queued frames immediately down to 85% of the new target (with 3ms de-click ramp).
+    //  2) If SPSC ever exceeds maxBufferBytes_ (e.g. repeated underruns or extreme clock drift),
+    //     trim cleanly back down so latency can NEVER accumulate unbounded.
+    if (!rebuilding && initialLeadInPackets_ == 0 && frameBytes_ > 0 && sampleRate_ > 0) {
+        const bool manualTrim = trimRequested_.exchange(false, std::memory_order_acq_rel);
+        const size_t avail = ringBuffer_->availableRead();
+        const size_t hardMax = maxBufferBytes_.load(std::memory_order_relaxed);
+        const double bytesPerMs =
+            (static_cast<double>(sampleRate_) * static_cast<double>(frameBytes_)) / 1000.0;
+
+        if (manualTrim && target > 0) {
+            size_t desired = (((target * 85u) / 100u) / frameBytes_) * frameBytes_;
+            if (avail > desired + static_cast<size_t>(frameBytes_) * 64u) {
+                size_t excess = ((avail - desired) / frameBytes_) * frameBytes_;
+                size_t dropped = ringBuffer_->discard(excess);
+                if (dropped > 0) {
+                    fadeInFramesTotal_ = std::clamp<uint32_t>(sampleRate_ / 300u, 32u, 256u);
+                    fadeInFramesRemaining_ = fadeInFramesTotal_;
+                    BP_LOGI("SPSC buffer trimmed live (-%.1f ms -> %.1f ms)",
+                            static_cast<double>(dropped) / bytesPerMs,
+                            static_cast<double>(ringBuffer_->availableRead()) / bytesPerMs);
+                }
+            }
+        } else if (hardMax > 0 && avail > hardMax) {
+            const size_t plus80ms =
+                (static_cast<size_t>(sampleRate_) * 80u / 1000u) * static_cast<size_t>(frameBytes_);
+            size_t desired = std::min(target + plus80ms, (hardMax * 75u) / 100u);
+            desired = (desired / frameBytes_) * frameBytes_;
+            if (avail > desired) {
+                size_t excess = ((avail - desired) / frameBytes_) * frameBytes_;
+                size_t dropped = ringBuffer_->discard(excess);
+                if (dropped > 0) {
+                    const uint64_t trimNum = latencyTrimCount_.fetch_add(1, std::memory_order_relaxed) + 1;
+                    fadeInFramesTotal_ = std::clamp<uint32_t>(sampleRate_ / 300u, 32u, 256u);
+                    fadeInFramesRemaining_ = fadeInFramesTotal_;
+                    BP_LOGW("[LATENCY-GUARD] SPSC exceeded ceiling (%.1f > %.1f ms), trimmed -%.1f ms -> %.1f ms (#%llu)",
+                            static_cast<double>(avail) / bytesPerMs,
+                            static_cast<double>(hardMax) / bytesPerMs,
+                            static_cast<double>(dropped) / bytesPerMs,
+                            static_cast<double>(ringBuffer_->availableRead()) / bytesPerMs,
+                            static_cast<unsigned long long>(trimNum));
+                }
+            }
         }
     }
 
@@ -386,10 +520,17 @@ void UsbIsoStreamer::fillAndSubmitOutSlot(TransferSlot* slot) {
         bool underrunHitThisUrb = false;
         for (int p = 0; p < numIsoPacketsPerUrb_; ++p) {
             const uint32_t pktBytes = pacer_.nextPacketBytes();
-            if (underrunHitThisUrb) {
+            if (initialLeadInPackets_ > 0) {
+                // Startup Speaker-HAL settle lead-in (clean digital silence, zero underrun count)
+                std::memset(dst, 0, pktBytes);
+                --initialLeadInPackets_;
+            } else if (underrunHitThisUrb) {
                 std::memset(dst, 0, pktBytes);
             } else {
                 const size_t got = ringBuffer_->read(dst, pktBytes);
+                if (got > 0 && fadeInFramesRemaining_ > 0) {
+                    applyFadeInPlace(dst, got);
+                }
                 if (got < pktBytes) {
                     std::memset(dst + got, 0, pktBytes - got);
                     isoUnderruns_.fetch_add(1, std::memory_order_relaxed);

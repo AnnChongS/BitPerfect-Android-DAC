@@ -243,6 +243,8 @@ public final class AppleMusicAudioTrackHook implements IXposedHookLoadPackage {
         String lastRouteSummary = "default";
         volatile long lastNonZeroWriteUptimeMs = 0L;
         volatile long lastReKickUptimeMs = 0L;
+        volatile int lastCheckedHeadPos = -1;
+        volatile long lastHeadProgressUptimeMs = 0L;
         final byte[] remainder = new byte[32];
         int remainderLen = 0;
 
@@ -455,6 +457,8 @@ public final class AppleMusicAudioTrackHook implements IXposedHookLoadPackage {
                 activeTrackId = st.trackId;
                 long now = SystemClock.uptimeMillis();
                 st.lastNonZeroWriteUptimeMs = now;
+                st.lastCheckedHeadPos = safePlaybackHeadPosition(track);
+                st.lastHeadProgressUptimeMs = now;
                 lastActiveWriteUptimeMs = now;
 
                 if (BRIDGE_CONNECTED.get()) {
@@ -576,15 +580,22 @@ public final class AppleMusicAudioTrackHook implements IXposedHookLoadPackage {
                 final AudioTrack track = (AudioTrack) param.thisObject;
 
                 if (written <= 0) {
-                    // Self-healing guard: if AudioFlinger internally paused server track (S = P,
-                    // FrmRdy == FrmCnt -> WRITE_NON_BLOCKING returns 0), re-kick Binder start() in <95ms!
+                    // Self-healing guard for Xiaomi HyperOS 60s AT::remove (S = P):
+                    // Normal DeepBuffer tracks can legitimately return written == 0 for 100-350ms
+                    // while full and actively playing on Speaker. ONLY re-kick pause()+play() if
+                    // getPlaybackHeadPosition() is ALSO completely frozen for >= 260ms!
                     if (written == 0 && BRIDGE_CONNECTED.get()
                             && safePlayState(track) == AudioTrack.PLAYSTATE_PLAYING) {
                         TrackState st = getOrCreateTrackState(track);
                         long now = SystemClock.uptimeMillis();
-                        if (st.lastNonZeroWriteUptimeMs > 0L
-                                && (now - st.lastNonZeroWriteUptimeMs) >= 95L
-                                && (now - st.lastReKickUptimeMs) >= 300L) {
+                        int headPos = safePlaybackHeadPosition(track);
+                        if (headPos >= 0 && (st.lastCheckedHeadPos < 0 || headPos != st.lastCheckedHeadPos)) {
+                            st.lastCheckedHeadPos = headPos;
+                            st.lastHeadProgressUptimeMs = now;
+                        } else if (st.lastNonZeroWriteUptimeMs > 0L
+                                && (now - st.lastNonZeroWriteUptimeMs) >= 260L
+                                && (st.lastHeadProgressUptimeMs == 0L || (now - st.lastHeadProgressUptimeMs) >= 260L)
+                                && (now - st.lastReKickUptimeMs) >= 600L) {
                             st.lastReKickUptimeMs = now;
                             reKickPausedServerTrack(track);
                         }
@@ -624,6 +635,8 @@ public final class AppleMusicAudioTrackHook implements IXposedHookLoadPackage {
                     if (st != null) {
                         st.remainderLen = 0;
                         st.lastNonZeroWriteUptimeMs = 0L;
+                        st.lastCheckedHeadPos = -1;
+                        st.lastHeadProgressUptimeMs = 0L;
                     }
                 }
                 if (id == activeTrackId && BRIDGE_CONNECTED.get()) {
@@ -664,6 +677,11 @@ public final class AppleMusicAudioTrackHook implements IXposedHookLoadPackage {
 
         final long now = SystemClock.uptimeMillis();
         st.lastNonZeroWriteUptimeMs = now;
+        int headPos = safePlaybackHeadPosition(track);
+        if (headPos >= 0 && headPos != st.lastCheckedHeadPos) {
+            st.lastCheckedHeadPos = headPos;
+            st.lastHeadProgressUptimeMs = now;
+        }
         final int playState = safePlayState(track);
         if (activeTrackId != st.trackId) {
             AudioTrack curActive = findTrackById(activeTrackId);
@@ -1281,6 +1299,14 @@ public final class AppleMusicAudioTrackHook implements IXposedHookLoadPackage {
             return track.getState();
         } catch (Throwable t) {
             return AudioTrack.STATE_UNINITIALIZED;
+        }
+    }
+
+    private static int safePlaybackHeadPosition(AudioTrack track) {
+        try {
+            return track.getPlaybackHeadPosition();
+        } catch (Throwable t) {
+            return -1;
         }
     }
 

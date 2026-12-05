@@ -203,7 +203,9 @@ public:
         SpscRingBuffer* ringBuffer,
         size_t targetBufferBytes,
         bool conservativeXhciRing,
-        std::string& outError
+        std::string& outError,
+        size_t maxBufferBytes = 0,
+        uint32_t initialSettleMs = 0
     );
 
     void stop();
@@ -211,9 +213,13 @@ public:
     bool isRunning() const { return running_.load(std::memory_order_acquire); }
     bool isRebuildingBuffer() const { return rebuildingBuffer_.load(std::memory_order_acquire); }
     void requestRebuffer() { rebufferRequested_.store(true, std::memory_order_release); }
+    void requestTrimToTarget() { trimRequested_.store(true, std::memory_order_release); }
     StreamTelemetry telemetry() const;
     void updateTargetBufferBytes(size_t bytes) {
         targetBufferBytes_.store(bytes, std::memory_order_relaxed);
+    }
+    void updateMaxBufferBytes(size_t bytes) {
+        maxBufferBytes_.store(bytes, std::memory_order_relaxed);
     }
 
 private:
@@ -228,6 +234,7 @@ private:
     void eventLoopThread();
     void fillAndSubmitOutSlot(TransferSlot* slot);
     void submitFeedbackSlot(TransferSlot* slot);
+    void applyFadeInPlace(uint8_t* pcm, size_t bytes);
 
     static void onOutTransferComplete(libusb_transfer* xfer);
     static void onFeedbackTransferComplete(libusb_transfer* xfer);
@@ -254,14 +261,20 @@ private:
     std::atomic<bool> stopRequested_{false};
     std::atomic<bool> rebuildingBuffer_{false};
     std::atomic<bool> rebufferRequested_{false};
+    std::atomic<bool> trimRequested_{false};
     std::atomic<int> inFlightCount_{0};
     std::atomic<uint64_t> packetsSubmitted_{0};
     std::atomic<uint64_t> transferErrors_{0};
     std::atomic<uint64_t> isoPacketErrors_{0};
     std::atomic<uint64_t> isoUnderruns_{0};
+    std::atomic<uint64_t> latencyTrimCount_{0};
     std::atomic<uint64_t> maxCallbackGapUs_{0};
     std::atomic<size_t> targetBufferBytes_{0};
+    std::atomic<size_t> maxBufferBytes_{0};
     std::atomic<int> isoThreadTid_{0};
+    uint32_t initialLeadInPackets_{0};
+    uint32_t fadeInFramesTotal_{0};
+    uint32_t fadeInFramesRemaining_{0};
     uint64_t lastOutCallbackNs_{0};
     IsoThreadStartedCallback onThreadStarted_;
     std::function<void(const char*)> onTrace_;
