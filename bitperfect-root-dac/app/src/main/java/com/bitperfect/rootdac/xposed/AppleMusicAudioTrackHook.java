@@ -5,7 +5,6 @@ import android.content.Context;
 import android.media.AudioDeviceInfo;
 import android.media.AudioFormat;
 import android.media.AudioManager;
-import android.media.AudioPlaybackConfiguration;
 import android.media.AudioTrack;
 import android.os.Process;
 import android.os.SystemClock;
@@ -65,6 +64,7 @@ public final class AppleMusicAudioTrackHook implements IXposedHookLoadPackage {
     public static final byte MSG_PCM_DATA = 2;
     public static final byte MSG_FLUSH = 3;
     public static final byte MSG_HELLO = 4;
+    public static final byte MSG_DIAG_EVENT = 5;
 
     // Matches NativeUsbAudioBridge.CAPTURE_FMT_*
     public static final byte FMT_S16_LE = 1;
@@ -454,7 +454,7 @@ public final class AppleMusicAudioTrackHook implements IXposedHookLoadPackage {
                     ? lpparam.processName
                     : lpparam.packageName;
             final int myPid = Process.myPid();
-            String banner = "[BitPerfectRootDAC] LSPosed v2.1.1 Universal Multi-App Hook (15Hz-Infrasonic + PortMuted Guard) active in "
+            String banner = "[BitPerfectRootDAC] LSPosed v2.1.2 Universal Multi-App Hook (15Hz-Infrasonic, volUntouched) active in "
                     + currentProcessName + " (pkg=" + currentPackageName + ", pid=" + myPid
                     + ", uid=" + Process.myUid() + ")";
             XposedBridge.log(banner);
@@ -821,11 +821,40 @@ public final class AppleMusicAudioTrackHook implements IXposedHookLoadPackage {
             if (safeState(track) == AudioTrack.STATE_INITIALIZED) {
                 track.pause();
                 track.play();
-                Log.i(TAG, "Re-kicked server-paused AudioTrack back to ACTIVE (" + reason + ")");
+                String detail = reason + ",sysVol=" + safeStreamMusicVolume();
+                Log.i(TAG, "Re-kicked server-paused AudioTrack back to ACTIVE (" + detail + ")");
+                enqueueDiagEvent(System.identityHashCode(track), safeSampleRate(track), detail);
             }
         } catch (Throwable ignored) {
         } finally {
             IN_INTERNAL_CTRL.set(Boolean.FALSE);
+        }
+    }
+
+    private static void enqueueDiagEvent(int trackId, int sampleRate, String detail) {
+        if (!BRIDGE_CONNECTED.get() || detail == null) return;
+        byte[] payload = detail.getBytes(StandardCharsets.UTF_8);
+        enqueuePacket(new OutboundPacket(
+                MSG_DIAG_EVENT,
+                (byte) 0,
+                (byte) 0,
+                (byte) 2,
+                sampleRate,
+                trackId,
+                payload,
+                payload.length,
+                false
+        ));
+    }
+
+    private static int safeStreamMusicVolume() {
+        try {
+            Context ctx = resolveAppContext();
+            if (ctx == null) return -1;
+            AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
+            return (am != null) ? am.getStreamVolume(AudioManager.STREAM_MUSIC) : -1;
+        } catch (Throwable ignored) {
+            return -1;
         }
     }
 
@@ -1145,7 +1174,7 @@ public final class AppleMusicAudioTrackHook implements IXposedHookLoadPackage {
                 + ";uid=" + Process.myUid()
                 + ";pkg=" + currentPackageName
                 + ";proc=" + currentProcessName
-                + ";route=" + st.lastRouteSummary + ",infrasonic15HzAnchor";
+                + ";route=" + st.lastRouteSummary + ",infrasonic15HzAnchor,volUntouched";
         byte[] payload = meta.getBytes(StandardCharsets.UTF_8);
         enqueuePacket(new OutboundPacket(
                 MSG_FORMAT_CONFIG,
@@ -1232,7 +1261,6 @@ public final class AppleMusicAudioTrackHook implements IXposedHookLoadPackage {
                     }
 
                     long lastHeartbeatMs = SystemClock.uptimeMillis();
-                    long lastMuteGuardMs = 0L;
                     while (true) {
                         OutboundPacket pkt = SEND_QUEUE.poll(180, TimeUnit.MILLISECONDS);
                         if (pkt != null) {
@@ -1255,12 +1283,6 @@ public final class AppleMusicAudioTrackHook implements IXposedHookLoadPackage {
                                 out.flush();
                                 lastHeartbeatMs = idleNowMs;
                             }
-                        }
-
-                        long nowMs = SystemClock.uptimeMillis();
-                        if (nowMs - lastMuteGuardMs >= 1500L) {
-                            lastMuteGuardMs = nowMs;
-                            ensureSpeakerPortNotMuted();
                         }
                     }
                 } catch (Throwable ignored) {
@@ -1407,62 +1429,6 @@ public final class AppleMusicAudioTrackHook implements IXposedHookLoadPackage {
                     && (nowMs - st.lastReKickUptimeMs) >= 600L) {
                 st.lastReKickUptimeMs = nowMs;
                 reKickPausedServerTrack(cur, "blocking-write-" + blockedMs + "ms");
-            }
-        } catch (Throwable ignored) {
-        }
-    }
-
-    /**
-     * Prevents Xiaomi HyperOS 60.0s `AT::remove` triggered by `PortMuted=true` (`STREAM_MUSIC == 0`).
-     * Note: Android anonymizes `AudioPlaybackConfiguration` for non-system apps (stripping
-     * `state:started` and `mutedState`), so we directly query `AudioManager.getStreamVolume` /
-     * `isStreamMute` while actively playing on Speaker and silently raise to step 1 (`flags = 0`,
-     * no UI popup), while our 15 Hz -50.5 dBFS infrasonic anchor keeps Speaker 100% inaudible!
-     */
-    private static void ensureSpeakerPortNotMuted() {
-        try {
-            boolean activelyPlaying = activeTrackId != 0
-                    && (SystemClock.uptimeMillis() - lastActiveWriteUptimeMs) < 3000L;
-            if (!activelyPlaying) return;
-
-            Context ctx = resolveAppContext();
-            if (ctx == null) return;
-            AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
-            if (am == null) return;
-
-            int curVol = am.getStreamVolume(AudioManager.STREAM_MUSIC);
-            boolean isMuted = am.isStreamMute(AudioManager.STREAM_MUSIC);
-            if (curVol <= 0 || isMuted) {
-                try {
-                    am.setStreamVolume(AudioManager.STREAM_MUSIC, 1, 0);
-                } catch (Throwable ignored) {
-                }
-                if (am.getStreamVolume(AudioManager.STREAM_MUSIC) <= 0 || am.isStreamMute(AudioManager.STREAM_MUSIC)) {
-                    am.adjustSuggestedStreamVolume(
-                            AudioManager.ADJUST_UNMUTE, AudioManager.STREAM_MUSIC, 0);
-                    am.adjustSuggestedStreamVolume(
-                            AudioManager.ADJUST_RAISE, AudioManager.STREAM_MUSIC, 0);
-                }
-                Log.i(TAG, "Cleared Speaker STREAM_MUSIC mute (vol=" + curVol + ", muted=" + isMuted
-                        + " -> 1) to prevent HyperOS 60s AT::remove");
-                return;
-            }
-
-            // Secondary fallback if OS exposes non-anonymized mutedState in AudioPlaybackConfiguration
-            java.util.List<AudioPlaybackConfiguration> configs = am.getActivePlaybackConfigurations();
-            if (configs == null || configs.isEmpty()) return;
-            for (AudioPlaybackConfiguration apc : configs) {
-                if (apc == null) continue;
-                String desc = apc.toString();
-                if (desc.contains("state:started") &&
-                        (desc.contains("streamVolume") || desc.contains("portVolume"))) {
-                    am.adjustSuggestedStreamVolume(
-                            AudioManager.ADJUST_UNMUTE, AudioManager.STREAM_MUSIC, 0);
-                    am.adjustSuggestedStreamVolume(
-                            AudioManager.ADJUST_RAISE, AudioManager.STREAM_MUSIC, 0);
-                    Log.i(TAG, "Cleared Speaker PortMuted via APC fallback (raised 1 step silently)");
-                    break;
-                }
             }
         } catch (Throwable ignored) {
         }

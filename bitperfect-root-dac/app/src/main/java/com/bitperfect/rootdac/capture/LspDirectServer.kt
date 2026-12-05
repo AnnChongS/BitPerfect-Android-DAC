@@ -412,6 +412,15 @@ class LspDirectServer(
                         }
                     }
 
+                    AppleMusicAudioTrackHook.MSG_DIAG_EVENT -> {
+                        val detail = readStringPayload(input, payloadLen)
+                        val bufMs = NativeUsbAudioBridge.getBufferedDurationMs()
+                        onLog(
+                            1,
+                            "[LSP-REKICK] 触发音轨无感唤醒 ($detail, SPSC=${"%.1f".format(bufMs)}ms)"
+                        )
+                    }
+
                     else -> {
                         skipFully(input, payloadLen)
                     }

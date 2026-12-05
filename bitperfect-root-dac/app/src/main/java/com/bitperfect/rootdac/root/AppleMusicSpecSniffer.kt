@@ -167,26 +167,6 @@ class AppleMusicSpecSniffer(
     }
 
     /**
-     * One-shot Root verification against `dumpsys audio`: detects whether Android's per-device
-     * Built-in Speaker route STILL reports `mutedState:streamVolume`/`portVolume` for the active
-     * LSPosed track (which causes Xiaomi HyperOS AudioFlinger `AT::remove` at exactly 60.0s).
-     * Returns true if `PortMuted` was detected and silently raised to step 1 (`flags = 0`).
-     */
-    fun checkAndClearSpeakerPortMutedViaRoot(uid: Int): Boolean {
-        val uidFilter = if (uid > 0) " | grep \"u/pid:$uid/\"" else ""
-        val probeCmd =
-            "dumpsys audio | grep \"state:started\"$uidFilter | grep -E \"streamVolume|portVolume\""
-        val res = Shell.cmd(probeCmd).exec()
-        val mutedHit = res.out.any { it.contains("streamVolume") || it.contains("portVolume") }
-        if (!mutedHit) return false
-        Shell.cmd(
-            "cmd media_session volume --stream 3 --set 1 >/dev/null 2>&1 || " +
-                "media volume --stream 3 --set 1 >/dev/null 2>&1 || true"
-        ).exec()
-        return true
-    }
-
-    /**
      * Queries `dumpsys media.audio_policy` once to inspect the true native sample rates & format
      * supported by this ROM's `r_submix` HAL.
      */
