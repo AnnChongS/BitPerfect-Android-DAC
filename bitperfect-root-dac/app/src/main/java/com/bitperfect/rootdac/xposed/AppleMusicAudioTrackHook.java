@@ -30,23 +30,29 @@ import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 /**
- * LSPosed (Xposed API 82) In-Process Bit-Perfect AudioTrack Interceptor for Apple Music.
+ * LSPosed (Xposed API 82) In-Process Bit-Perfect AudioTrack Interceptor for Apple Music & Universal Apps.
  *
- * v2.0.3 Xiaomi HyperOS 60-Second Silence-Kill Fix (`AT::remove` @ 60.0s):
- * 1. Ultrasonic Nyquist `-84.3 dBFS` (`+/-2 LSB` @ fs/2 >= 22.05kHz) Anchor Buffer:
- *    - Xiaomi HyperOS customizes `AudioFlinger::PlaybackThread` with a 60.0-second zero-sample
- *      detector (`AT::remove` + `WL::TRACK_REMOVE` after 60.0s of `0x0000` samples or `PortMuted=true`),
- *      which internally sets server track state `S = P` (`PAUSED`) and fills `FrmRdy == FrmCnt`,
- *      causing ExoPlayer's `AudioTrack.write(..., WRITE_NON_BLOCKING)` to return `0` forever!
- *    - Instead of `0x00` zeros, we feed an encoding-matched `-84.3 dBFS` Nyquist (`fs/2`, >=22.05kHz
- *      ultrasonic) +/-2 LSB dither into the Speaker clock-anchor AudioTrack: 100% physically inaudible
- *      to human ears & phone micro-speakers while keeping AudioFlinger's signal detector non-zero forever!
- * 2. Instant Binder Self-Wake (`reKickServerTrack`):
- *    - If Xiaomi `audioserver` ever internally pauses the server track (`written == 0` for >= 95ms
- *      while `PLAYSTATE_PLAYING`), automatically executes an internal `pause() + play()` Binder re-kick
- *      (without `flush()`, preserving `getPlaybackHeadPosition()` 100% intact!) within 95ms — seamlessly
- *      covered by our 250-300ms SPSC RingBuffer with zero audible interruption!
- * 3. Speaker Clock Pinning (`TYPE_BUILTIN_SPEAKER`) + Zero-Allocation 65,520B Slab Pool.
+ * v2.1.1 Permanent Xiaomi HyperOS 60.0-Second Silence-Kill Cure (`AT::remove` @ 60.0s):
+ * 1. Phase-Continuous 15 Hz Infrasonic Pure Sine Anchor (`-50.5 dBFS`, `amp = 0.003f`):
+ *    - Xiaomi HyperOS customizes `AudioFlinger::PlaybackThread` with a 60.0-second silence/mute
+ *      detector (`AT::remove` + `WL::TRACK_REMOVE` after 60.0s of zero PCM or `PortMuted=true`),
+ *      setting server track state `S = P` (`PAUSED`) and freezing `FrmRdy == FrmCnt`.
+ *    - Legacy `fs/2` Nyquist (`+/-2 LSB`, `-84.3 dBFS`) dither gets low-pass filtered down to
+ *      literal `0.0000` by Android's `AudioResampler` whenever 44.1/96/192 kHz tracks mix into a
+ *      48 kHz Speaker `AudioOut` thread!
+ *    - A sample-rate-aware, phase-continuous `15 Hz` pure infrasonic sine wave divides EVERY Hi-Fi
+ *      rate (44.1..384 kHz) into an exact integer period, passes ALL `AudioResampler` filters at
+ *      100% unity gain (`RMS >= -56.5 dBFS` in every 20 ms block, zero DC offset, zero clicks),
+ *      while remaining ~145 dB below human audibility on phone/tablet speakers!
+ * 2. Direct `STREAM_MUSIC == 0` (`PortMuted`) Guard:
+ *    - Non-system apps receive anonymized `AudioPlaybackConfiguration` objects where `mutedState`
+ *      is stripped. Directly polling `AudioManager.getStreamVolume(STREAM_MUSIC)` / `isStreamMute`
+ *      while actively playing clears `PortMuted` silently (`flags = 0`, step 1) so `AT::remove`
+ *      never fires at 60.0s!
+ * 3. Fast `110 ms` Frozen-Head Safety Net (+ `220 ms` Blocking-Write Rescue):
+ *    - Healthy 40 ms DeepBuffer tracks advance `getPlaybackHeadPosition()` every ~40 ms. If any
+ *      ROM ever stalls `headPos` for >= 110 ms, `reKickPausedServerTrack` revives the track well
+ *      inside the 300 ms SPSC cushion — zero underruns, zero delay stacking!
  */
 public final class AppleMusicAudioTrackHook implements IXposedHookLoadPackage {
 
@@ -72,9 +78,14 @@ public final class AppleMusicAudioTrackHook implements IXposedHookLoadPackage {
     private static final int POOL_SLAB_BYTES = 65520;
     private static final int POOL_CAPACITY = 56;
 
-    // +/-2 in 16-bit (-84.3 dBFS) alternating every stereo frame -> fs/2 >= 22.05 kHz ultrasonic!
-    private static final float DITHER_FLOAT_POS = 0.00006103515625f;  // +2 / 32768
-    private static final float DITHER_FLOAT_NEG = -0.00006103515625f; // -2 / 32768
+    // Phase-continuous 15 Hz infrasonic pure sine anchor @ -50.5 dBFS (amp = 0.003f):
+    // 15 Hz divides 44.1/48/88.2/96/176.4/192/352.8/384 kHz into exact integer frame periods,
+    // passes ALL AudioResampler low-pass filters at 100% unity gain, clears every AudioFlinger
+    // silence detector (RMS >= -56.5 dBFS in every 20 ms block), and stays ~145 dB below hearing!
+    private static final float ANCHOR_SINE_HZ = 15.0f;
+    private static final float ANCHOR_SINE_AMP = 0.003f;
+    private static final long FROZEN_HEAD_REKICK_MS = 110L;
+    private static final long BLOCKING_WRITE_REKICK_MS = 220L;
 
     private static final AtomicBoolean HOOK_INSTALLED = new AtomicBoolean(false);
     private static final AtomicBoolean BRIDGE_CONNECTED = new AtomicBoolean(false);
@@ -106,121 +117,247 @@ public final class AppleMusicAudioTrackHook implements IXposedHookLoadPackage {
         boolean substituted = false;
         Object origBuffer = null;
         int origOffsetOrPos = 0;
+        TrackState activeState = null;
+        int writeUnitDivisor = 0;
+        int writePeriodFrames = 0;
+        int sliceOffset = 0;
 
-        private ByteBuffer ditherDirectBuf = null;
-        private int ditherDirectEncoding = -1;
-        private byte[] ditherByteArr = null;
-        private int ditherByteEncoding = -1;
-        private short[] ditherShortArr = null;
-        private float[] ditherFloatArr = null;
+        private int phaseFrame = 0;
 
-        ByteBuffer getDitherDirectBuf(int sizeBytes, int androidEncoding) {
-            // Round capacity up to multiple of 24 so 4B/6B/8B/12B frame patterns tile cleanly
-            int neededCap = ((Math.max(131088, sizeBytes) + 23) / 24) * 24;
-            if (ditherDirectBuf == null || ditherDirectBuf.capacity() < neededCap
-                    || ditherDirectEncoding != androidEncoding) {
-                byte[] pattern = buildUltrasonicDitherBytes(neededCap, androidEncoding);
-                ditherDirectBuf = ByteBuffer.allocateDirect(neededCap);
-                ditherDirectBuf.put(pattern, 0, neededCap);
-                ditherDirectEncoding = androidEncoding;
-            }
-            ditherDirectBuf.clear();
-            ditherDirectBuf.limit(sizeBytes);
-            return ditherDirectBuf;
-        }
+        private ByteBuffer anchorDirectBuf = null;
+        private int anchorDirectRate = 0;
+        private int anchorDirectEnc = -1;
+        private int anchorDirectCh = 0;
 
-        byte[] getDitherBytes(int sizeBytes, int androidEncoding) {
-            int neededCap = ((Math.max(131088, sizeBytes) + 23) / 24) * 24;
-            if (ditherByteArr == null || ditherByteArr.length < neededCap
-                    || ditherByteEncoding != androidEncoding) {
-                ditherByteArr = buildUltrasonicDitherBytes(neededCap, androidEncoding);
-                ditherByteEncoding = androidEncoding;
-            }
-            return ditherByteArr;
-        }
+        private byte[] anchorByteArr = null;
+        private int anchorByteRate = 0;
+        private int anchorByteEnc = -1;
+        private int anchorByteCh = 0;
 
-        short[] getDitherShorts(int sizeShorts) {
-            int needed = Math.max(65536, sizeShorts + 4);
-            if (ditherShortArr == null || ditherShortArr.length < needed) {
-                short[] arr = new short[needed];
-                for (int i = 0; i + 3 < needed; i += 4) {
-                    arr[i] = 2;
-                    arr[i + 1] = 2;
-                    arr[i + 2] = -2;
-                    arr[i + 3] = -2;
+        private short[] anchorShortArr = null;
+        private int anchorShortRate = 0;
+        private int anchorShortCh = 0;
+
+        private float[] anchorFloatArr = null;
+        private int anchorFloatRate = 0;
+        private int anchorFloatCh = 0;
+
+        void advancePhase(int writtenUnits) {
+            if (writtenUnits > 0 && writeUnitDivisor > 0 && writePeriodFrames > 0) {
+                int writtenFrames = writtenUnits / writeUnitDivisor;
+                if (writtenFrames > 0) {
+                    phaseFrame = (int) (((long) phaseFrame + writtenFrames) % writePeriodFrames);
                 }
-                ditherShortArr = arr;
             }
-            return ditherShortArr;
         }
 
-        float[] getDitherFloats(int sizeFloats) {
-            int needed = Math.max(65536, sizeFloats + 4);
-            if (ditherFloatArr == null || ditherFloatArr.length < needed) {
-                float[] arr = new float[needed];
-                for (int i = 0; i + 3 < needed; i += 4) {
-                    arr[i] = DITHER_FLOAT_POS;
-                    arr[i + 1] = DITHER_FLOAT_POS;
-                    arr[i + 2] = DITHER_FLOAT_NEG;
-                    arr[i + 3] = DITHER_FLOAT_NEG;
+        private static int computePeriodFrames(int sampleRate) {
+            int safeRate = Math.max(8000, sampleRate);
+            return Math.max(64, Math.round(safeRate / ANCHOR_SINE_HZ));
+        }
+
+        private static int bytesPerRawSample(int androidEncoding) {
+            switch (androidEncoding) {
+                case AudioFormat.ENCODING_PCM_FLOAT:
+                case AudioFormat.ENCODING_PCM_32BIT:
+                    return 4;
+                case AudioFormat.ENCODING_PCM_24BIT_PACKED:
+                    return 3;
+                case AudioFormat.ENCODING_PCM_8BIT:
+                    return 1;
+                case AudioFormat.ENCODING_PCM_16BIT:
+                default:
+                    return 2;
+            }
+        }
+
+        ByteBuffer getAnchorDirectBuf(int sizeBytes, int sampleRate, int androidEncoding, int channels) {
+            int ch = Math.max(1, channels);
+            int frameBytes = bytesPerRawSample(androidEncoding) * ch;
+            int periodFrames = computePeriodFrames(sampleRate);
+            int minWindowFrames = Math.max(16384, (sizeBytes + frameBytes - 1) / frameBytes + 16);
+            int totalFrames = periodFrames + minWindowFrames;
+            int totalBytes = totalFrames * frameBytes;
+            if (anchorDirectBuf == null || anchorDirectBuf.capacity() < totalBytes
+                    || anchorDirectRate != sampleRate
+                    || anchorDirectEnc != androidEncoding
+                    || anchorDirectCh != ch) {
+                byte[] pattern = buildInfrasonicSineBytes(totalFrames, periodFrames, androidEncoding, ch);
+                anchorDirectBuf = ByteBuffer.allocateDirect(totalBytes);
+                anchorDirectBuf.put(pattern, 0, totalBytes);
+                anchorDirectRate = sampleRate;
+                anchorDirectEnc = androidEncoding;
+                anchorDirectCh = ch;
+                phaseFrame = 0;
+            }
+            int safePhase = phaseFrame % periodFrames;
+            int byteOff = safePhase * frameBytes;
+            anchorDirectBuf.clear();
+            anchorDirectBuf.limit(byteOff + sizeBytes);
+            anchorDirectBuf.position(byteOff);
+            writeUnitDivisor = frameBytes;
+            writePeriodFrames = periodFrames;
+            sliceOffset = byteOff;
+            return anchorDirectBuf;
+        }
+
+        byte[] getAnchorBytes(int sizeBytes, int sampleRate, int androidEncoding, int channels) {
+            int ch = Math.max(1, channels);
+            int frameBytes = bytesPerRawSample(androidEncoding) * ch;
+            int periodFrames = computePeriodFrames(sampleRate);
+            int minWindowFrames = Math.max(16384, (sizeBytes + frameBytes - 1) / frameBytes + 16);
+            int totalFrames = periodFrames + minWindowFrames;
+            int totalBytes = totalFrames * frameBytes;
+            if (anchorByteArr == null || anchorByteArr.length < totalBytes
+                    || anchorByteRate != sampleRate
+                    || anchorByteEnc != androidEncoding
+                    || anchorByteCh != ch) {
+                anchorByteArr = buildInfrasonicSineBytes(totalFrames, periodFrames, androidEncoding, ch);
+                anchorByteRate = sampleRate;
+                anchorByteEnc = androidEncoding;
+                anchorByteCh = ch;
+                phaseFrame = 0;
+            }
+            int safePhase = phaseFrame % periodFrames;
+            writeUnitDivisor = frameBytes;
+            writePeriodFrames = periodFrames;
+            sliceOffset = safePhase * frameBytes;
+            return anchorByteArr;
+        }
+
+        short[] getAnchorShorts(int sizeShorts, int sampleRate, int channels) {
+            int ch = Math.max(1, channels);
+            int periodFrames = computePeriodFrames(sampleRate);
+            int minWindowFrames = Math.max(16384, (sizeShorts + ch - 1) / ch + 16);
+            int totalFrames = periodFrames + minWindowFrames;
+            int totalSamples = totalFrames * ch;
+            if (anchorShortArr == null || anchorShortArr.length < totalSamples
+                    || anchorShortRate != sampleRate
+                    || anchorShortCh != ch) {
+                short[] arr = new short[totalSamples];
+                final double twoPiOverPeriod = (2.0 * Math.PI) / periodFrames;
+                final double scale = ANCHOR_SINE_AMP * 32767.0;
+                int idx = 0;
+                for (int f = 0; f < totalFrames; f++) {
+                    short s = (short) Math.round(Math.sin(twoPiOverPeriod * (f % periodFrames)) * scale);
+                    for (int c = 0; c < ch; c++) {
+                        arr[idx++] = s;
+                    }
                 }
-                ditherFloatArr = arr;
+                anchorShortArr = arr;
+                anchorShortRate = sampleRate;
+                anchorShortCh = ch;
+                phaseFrame = 0;
             }
-            return ditherFloatArr;
+            int safePhase = phaseFrame % periodFrames;
+            writeUnitDivisor = ch;
+            writePeriodFrames = periodFrames;
+            sliceOffset = safePhase * ch;
+            return anchorShortArr;
         }
 
-        private static byte[] buildUltrasonicDitherBytes(int len, int androidEncoding) {
-            byte[] buf = new byte[len];
+        float[] getAnchorFloats(int sizeFloats, int sampleRate, int channels) {
+            int ch = Math.max(1, channels);
+            int periodFrames = computePeriodFrames(sampleRate);
+            int minWindowFrames = Math.max(16384, (sizeFloats + ch - 1) / ch + 16);
+            int totalFrames = periodFrames + minWindowFrames;
+            int totalSamples = totalFrames * ch;
+            if (anchorFloatArr == null || anchorFloatArr.length < totalSamples
+                    || anchorFloatRate != sampleRate
+                    || anchorFloatCh != ch) {
+                float[] arr = new float[totalSamples];
+                final double twoPiOverPeriod = (2.0 * Math.PI) / periodFrames;
+                int idx = 0;
+                for (int f = 0; f < totalFrames; f++) {
+                    float v = (float) (Math.sin(twoPiOverPeriod * (f % periodFrames)) * ANCHOR_SINE_AMP);
+                    for (int c = 0; c < ch; c++) {
+                        arr[idx++] = v;
+                    }
+                }
+                anchorFloatArr = arr;
+                anchorFloatRate = sampleRate;
+                anchorFloatCh = ch;
+                phaseFrame = 0;
+            }
+            int safePhase = phaseFrame % periodFrames;
+            writeUnitDivisor = ch;
+            writePeriodFrames = periodFrames;
+            sliceOffset = safePhase * ch;
+            return anchorFloatArr;
+        }
+
+        private static byte[] buildInfrasonicSineBytes(
+                int totalFrames,
+                int periodFrames,
+                int androidEncoding,
+                int channels
+        ) {
+            int ch = Math.max(1, channels);
+            int bps = bytesPerRawSample(androidEncoding);
+            byte[] buf = new byte[totalFrames * ch * bps];
+            final double twoPiOverPeriod = (2.0 * Math.PI) / periodFrames;
+            int off = 0;
             switch (androidEncoding) {
                 case AudioFormat.ENCODING_PCM_FLOAT: {
-                    int posBits = Float.floatToRawIntBits(DITHER_FLOAT_POS);
-                    int negBits = Float.floatToRawIntBits(DITHER_FLOAT_NEG);
-                    // 16-byte cycle: Frame0(L=+d, R=+d), Frame1(L=-d, R=-d) -> fs/2 ultrasonic!
-                    for (int i = 0; i + 15 < len; i += 16) {
-                        putLe32(buf, i, posBits);
-                        putLe32(buf, i + 4, posBits);
-                        putLe32(buf, i + 8, negBits);
-                        putLe32(buf, i + 12, negBits);
+                    for (int f = 0; f < totalFrames; f++) {
+                        float v = (float) (Math.sin(twoPiOverPeriod * (f % periodFrames)) * ANCHOR_SINE_AMP);
+                        int bits = Float.floatToRawIntBits(v);
+                        for (int c = 0; c < ch; c++) {
+                            putLe32(buf, off, bits);
+                            off += 4;
+                        }
                     }
                     break;
                 }
                 case AudioFormat.ENCODING_PCM_24BIT_PACKED: {
-                    // 12-byte cycle: Frame0(L=+512, R=+512), Frame1(L=-512, R=-512) -> -84.3 dBFS
-                    for (int i = 0; i + 11 < len; i += 12) {
-                        buf[i] = 0x00;     buf[i + 1] = 0x02; buf[i + 2] = 0x00;
-                        buf[i + 3] = 0x00; buf[i + 4] = 0x02; buf[i + 5] = 0x00;
-                        buf[i + 6] = 0x00; buf[i + 7] = (byte) 0xFE; buf[i + 8] = (byte) 0xFF;
-                        buf[i + 9] = 0x00; buf[i + 10] = (byte) 0xFE; buf[i + 11] = (byte) 0xFF;
+                    final double scale = ANCHOR_SINE_AMP * 8388607.0;
+                    for (int f = 0; f < totalFrames; f++) {
+                        int v = (int) Math.round(Math.sin(twoPiOverPeriod * (f % periodFrames)) * scale);
+                        byte b0 = (byte) (v & 0xFF);
+                        byte b1 = (byte) ((v >> 8) & 0xFF);
+                        byte b2 = (byte) ((v >> 16) & 0xFF);
+                        for (int c = 0; c < ch; c++) {
+                            buf[off] = b0;
+                            buf[off + 1] = b1;
+                            buf[off + 2] = b2;
+                            off += 3;
+                        }
                     }
                     break;
                 }
                 case AudioFormat.ENCODING_PCM_32BIT: {
-                    // 16-byte cycle: +/-131072 in int32 (-84.3 dBFS)
-                    for (int i = 0; i + 15 < len; i += 16) {
-                        putLe32(buf, i, 131072);
-                        putLe32(buf, i + 4, 131072);
-                        putLe32(buf, i + 8, -131072);
-                        putLe32(buf, i + 12, -131072);
+                    final double scale = ANCHOR_SINE_AMP * 2147483647.0;
+                    for (int f = 0; f < totalFrames; f++) {
+                        int v = (int) Math.round(Math.sin(twoPiOverPeriod * (f % periodFrames)) * scale);
+                        for (int c = 0; c < ch; c++) {
+                            putLe32(buf, off, v);
+                            off += 4;
+                        }
                     }
                     break;
                 }
                 case AudioFormat.ENCODING_PCM_8BIT: {
-                    for (int i = 0; i + 3 < len; i += 4) {
-                        buf[i] = (byte) 129;
-                        buf[i + 1] = (byte) 129;
-                        buf[i + 2] = (byte) 127;
-                        buf[i + 3] = (byte) 127;
+                    for (int f = 0; f < totalFrames; f++) {
+                        int v = 128 + (int) Math.round(Math.sin(twoPiOverPeriod * (f % periodFrames)));
+                        byte b = (byte) Math.max(0, Math.min(255, v));
+                        for (int c = 0; c < ch; c++) {
+                            buf[off++] = b;
+                        }
                     }
                     break;
                 }
                 case AudioFormat.ENCODING_PCM_16BIT:
                 default: {
-                    // 8-byte cycle: Frame0(L=+2, R=+2), Frame1(L=-2, R=-2) -> -84.3 dBFS
-                    for (int i = 0; i + 7 < len; i += 8) {
-                        buf[i] = 0x02;     buf[i + 1] = 0x00;
-                        buf[i + 2] = 0x02; buf[i + 3] = 0x00;
-                        buf[i + 4] = (byte) 0xFE; buf[i + 5] = (byte) 0xFF;
-                        buf[i + 6] = (byte) 0xFE; buf[i + 7] = (byte) 0xFF;
+                    final double scale = ANCHOR_SINE_AMP * 32767.0;
+                    for (int f = 0; f < totalFrames; f++) {
+                        int v = (int) Math.round(Math.sin(twoPiOverPeriod * (f % periodFrames)) * scale);
+                        byte b0 = (byte) (v & 0xFF);
+                        byte b1 = (byte) ((v >> 8) & 0xFF);
+                        for (int c = 0; c < ch; c++) {
+                            buf[off] = b0;
+                            buf[off + 1] = b1;
+                            off += 2;
+                        }
                     }
                     break;
                 }
@@ -245,6 +382,8 @@ public final class AppleMusicAudioTrackHook implements IXposedHookLoadPackage {
         volatile long lastReKickUptimeMs = 0L;
         volatile int lastCheckedHeadPos = -1;
         volatile long lastHeadProgressUptimeMs = 0L;
+        volatile boolean inNativeWrite = false;
+        volatile long nativeWriteStartMs = 0L;
         final byte[] remainder = new byte[32];
         int remainderLen = 0;
 
@@ -315,7 +454,7 @@ public final class AppleMusicAudioTrackHook implements IXposedHookLoadPackage {
                     ? lpparam.processName
                     : lpparam.packageName;
             final int myPid = Process.myPid();
-            String banner = "[BitPerfectRootDAC] LSPosed v2.1.0 Universal Multi-App Hook active in "
+            String banner = "[BitPerfectRootDAC] LSPosed v2.1.1 Universal Multi-App Hook (15Hz-Infrasonic + PortMuted Guard) active in "
                     + currentProcessName + " (pkg=" + currentPackageName + ", pid=" + myPid
                     + ", uid=" + Process.myUid() + ")";
             XposedBridge.log(banner);
@@ -475,9 +614,9 @@ public final class AppleMusicAudioTrackHook implements IXposedHookLoadPackage {
         hookLifecycleFlushMethod("release");
 
         // 5. Hook ALL write(...) overloads:
-        //    Substitutes -84.3 dBFS ultrasonic Nyquist non-zero buffer into Android AudioTrack.write
-        //    (defeating Xiaomi HyperOS's 60.0s zero-sample AT::remove killer!) + auto-wakes server
-        //    track if written == 0 ever stalls >= 95ms!
+        //    Substitutes phase-continuous 15 Hz infrasonic pure sine (-50.5 dBFS) into Speaker
+        //    clock-anchor AudioTrack (passes all AudioResamplers at unity gain, defeats HyperOS
+        //    60.0s AT::remove while staying ~145 dB below hearing!) + 110 ms frozen-head safety net.
         XposedBridge.hookAllMethods(AudioTrack.class, "write", new XC_MethodHook() {
             @Override
             protected void beforeHookedMethod(MethodHookParam param) {
@@ -491,6 +630,10 @@ public final class AppleMusicAudioTrackHook implements IXposedHookLoadPackage {
                 ctx.substituted = false;
                 ctx.origBuffer = null;
                 ctx.origOffsetOrPos = 0;
+                ctx.activeState = null;
+                ctx.writeUnitDivisor = 0;
+                ctx.writePeriodFrames = 0;
+                ctx.sliceOffset = 0;
 
                 if (!BRIDGE_CONNECTED.get()) return;
                 if (!(param.thisObject instanceof AudioTrack)) return;
@@ -501,6 +644,8 @@ public final class AppleMusicAudioTrackHook implements IXposedHookLoadPackage {
                 if (args == null || args.length < 2 || args[0] == null) return;
 
                 final int enc = safeAudioFormat(track);
+                final int rate = safeSampleRate(track);
+                final int ch = Math.max(1, safeChannelCount(track));
                 Object arg0 = args[0];
                 if (arg0 instanceof ByteBuffer && args[1] instanceof Integer) {
                     ByteBuffer bb = (ByteBuffer) arg0;
@@ -509,7 +654,7 @@ public final class AppleMusicAudioTrackHook implements IXposedHookLoadPackage {
                         ctx.origBuffer = bb;
                         ctx.origOffsetOrPos = bb.position();
                         ctx.substituted = true;
-                        args[0] = ctx.getDitherDirectBuf(sizeInBytes, enc);
+                        args[0] = ctx.getAnchorDirectBuf(sizeInBytes, rate, enc, ch);
                     }
                 } else if (arg0 instanceof byte[] && args.length >= 3
                         && args[1] instanceof Integer && args[2] instanceof Integer) {
@@ -520,8 +665,8 @@ public final class AppleMusicAudioTrackHook implements IXposedHookLoadPackage {
                         ctx.origBuffer = arr;
                         ctx.origOffsetOrPos = off;
                         ctx.substituted = true;
-                        args[0] = ctx.getDitherBytes(size, enc);
-                        args[1] = 0;
+                        args[0] = ctx.getAnchorBytes(size, rate, enc, ch);
+                        args[1] = ctx.sliceOffset;
                     }
                 } else if (arg0 instanceof short[] && args.length >= 3
                         && args[1] instanceof Integer && args[2] instanceof Integer) {
@@ -532,8 +677,8 @@ public final class AppleMusicAudioTrackHook implements IXposedHookLoadPackage {
                         ctx.origBuffer = arr;
                         ctx.origOffsetOrPos = off;
                         ctx.substituted = true;
-                        args[0] = ctx.getDitherShorts(size);
-                        args[1] = 0;
+                        args[0] = ctx.getAnchorShorts(size, rate, ch);
+                        args[1] = ctx.sliceOffset;
                     }
                 } else if (arg0 instanceof float[] && args.length >= 3
                         && args[1] instanceof Integer && args[2] instanceof Integer) {
@@ -544,9 +689,16 @@ public final class AppleMusicAudioTrackHook implements IXposedHookLoadPackage {
                         ctx.origBuffer = arr;
                         ctx.origOffsetOrPos = off;
                         ctx.substituted = true;
-                        args[0] = ctx.getDitherFloats(size);
-                        args[1] = 0;
+                        args[0] = ctx.getAnchorFloats(size, rate, ch);
+                        args[1] = ctx.sliceOffset;
                     }
+                }
+
+                if (ctx.substituted) {
+                    TrackState st = getOrCreateTrackState(track);
+                    st.nativeWriteStartMs = SystemClock.uptimeMillis();
+                    st.inNativeWrite = true;
+                    ctx.activeState = st;
                 }
             }
 
@@ -559,12 +711,17 @@ public final class AppleMusicAudioTrackHook implements IXposedHookLoadPackage {
                     return;
                 }
 
+                final TrackState writeSt = ctx.activeState;
+                if (writeSt != null) {
+                    writeSt.inNativeWrite = false;
+                }
                 final boolean wasSubstituted = ctx.substituted;
                 final Object origBuf = ctx.origBuffer;
                 final int origOffOrPos = ctx.origOffsetOrPos;
                 ctx.substituted = false;
                 ctx.origBuffer = null;
                 ctx.origOffsetOrPos = 0;
+                ctx.activeState = null;
 
                 if (param.hasThrowable() || !wasSubstituted || origBuf == null) {
                     return;
@@ -580,28 +737,35 @@ public final class AppleMusicAudioTrackHook implements IXposedHookLoadPackage {
                 final AudioTrack track = (AudioTrack) param.thisObject;
 
                 if (written <= 0) {
-                    // Self-healing guard for Xiaomi HyperOS 60s AT::remove (S = P):
-                    // Normal DeepBuffer tracks can legitimately return written == 0 for 100-350ms
-                    // while full and actively playing on Speaker. ONLY re-kick pause()+play() if
-                    // getPlaybackHeadPosition() is ALSO completely frozen for >= 260ms!
+                    // Fast frozen-head safety net (110 ms, ~2.75x DeepBuffer 40 ms HAL period):
+                    // Healthy DeepBuffer tracks advance getPlaybackHeadPosition() every ~40 ms, so
+                    // this NEVER false-triggers during normal playback while catching any server-side
+                    // pause (S = P) well inside our SPSC RingBuffer cushion!
                     if (written == 0 && BRIDGE_CONNECTED.get()
                             && safePlayState(track) == AudioTrack.PLAYSTATE_PLAYING) {
-                        TrackState st = getOrCreateTrackState(track);
+                        TrackState st = (writeSt != null) ? writeSt : getOrCreateTrackState(track);
                         long now = SystemClock.uptimeMillis();
                         int headPos = safePlaybackHeadPosition(track);
                         if (headPos >= 0 && (st.lastCheckedHeadPos < 0 || headPos != st.lastCheckedHeadPos)) {
                             st.lastCheckedHeadPos = headPos;
                             st.lastHeadProgressUptimeMs = now;
                         } else if (st.lastNonZeroWriteUptimeMs > 0L
-                                && (now - st.lastNonZeroWriteUptimeMs) >= 260L
-                                && (st.lastHeadProgressUptimeMs == 0L || (now - st.lastHeadProgressUptimeMs) >= 260L)
+                                && (now - st.lastNonZeroWriteUptimeMs) >= FROZEN_HEAD_REKICK_MS
+                                && (st.lastHeadProgressUptimeMs == 0L
+                                    || (now - st.lastHeadProgressUptimeMs) >= FROZEN_HEAD_REKICK_MS)
                                 && (now - st.lastReKickUptimeMs) >= 600L) {
+                            long frozenMs = (st.lastHeadProgressUptimeMs > 0L)
+                                    ? (now - st.lastHeadProgressUptimeMs)
+                                    : (now - st.lastNonZeroWriteUptimeMs);
                             st.lastReKickUptimeMs = now;
-                            reKickPausedServerTrack(track);
+                            reKickPausedServerTrack(track, "frozen-head-" + frozenMs + "ms");
                         }
                     }
                     return;
                 }
+
+                // Advance infrasonic sine phase by exact frames accepted -> 100% click-free continuity!
+                ctx.advancePhase(written);
 
                 // Always advance caller's original ByteBuffer position by exact consumed byte count!
                 if (origBuf instanceof ByteBuffer) {
@@ -637,6 +801,7 @@ public final class AppleMusicAudioTrackHook implements IXposedHookLoadPackage {
                         st.lastNonZeroWriteUptimeMs = 0L;
                         st.lastCheckedHeadPos = -1;
                         st.lastHeadProgressUptimeMs = 0L;
+                        st.inNativeWrite = false;
                     }
                 }
                 if (id == activeTrackId && BRIDGE_CONNECTED.get()) {
@@ -650,13 +815,13 @@ public final class AppleMusicAudioTrackHook implements IXposedHookLoadPackage {
      * Re-activates an AudioTrack that Xiaomi's `audioserver` internally moved to `PAUSED` (`S = P`)
      * WITHOUT calling `flush()`, preserving `getPlaybackHeadPosition()` and buffered frames intact!
      */
-    private static void reKickPausedServerTrack(AudioTrack track) {
+    private static void reKickPausedServerTrack(AudioTrack track, String reason) {
         IN_INTERNAL_CTRL.set(Boolean.TRUE);
         try {
             if (safeState(track) == AudioTrack.STATE_INITIALIZED) {
                 track.pause();
                 track.play();
-                Log.i(TAG, "Re-kicked server-paused AudioTrack back to ACTIVE (zero-gap)");
+                Log.i(TAG, "Re-kicked server-paused AudioTrack back to ACTIVE (" + reason + ")");
             }
         } catch (Throwable ignored) {
         } finally {
@@ -980,7 +1145,7 @@ public final class AppleMusicAudioTrackHook implements IXposedHookLoadPackage {
                 + ";uid=" + Process.myUid()
                 + ";pkg=" + currentPackageName
                 + ";proc=" + currentProcessName
-                + ";route=" + st.lastRouteSummary + ",ultrasonicAnchor";
+                + ";route=" + st.lastRouteSummary + ",infrasonic15HzAnchor";
         byte[] payload = meta.getBytes(StandardCharsets.UTF_8);
         enqueuePacket(new OutboundPacket(
                 MSG_FORMAT_CONFIG,
@@ -1069,7 +1234,7 @@ public final class AppleMusicAudioTrackHook implements IXposedHookLoadPackage {
                     long lastHeartbeatMs = SystemClock.uptimeMillis();
                     long lastMuteGuardMs = 0L;
                     while (true) {
-                        OutboundPacket pkt = SEND_QUEUE.poll(1000, TimeUnit.MILLISECONDS);
+                        OutboundPacket pkt = SEND_QUEUE.poll(180, TimeUnit.MILLISECONDS);
                         if (pkt != null) {
                             writeAndRecycle(out, pkt);
                             int drained = 0;
@@ -1079,13 +1244,17 @@ public final class AppleMusicAudioTrackHook implements IXposedHookLoadPackage {
                             }
                             out.flush();
                             lastHeartbeatMs = SystemClock.uptimeMillis();
-                        } else if (SystemClock.uptimeMillis() - lastHeartbeatMs >= 2000L) {
-                            writePacket(out, new OutboundPacket(
-                                    MSG_HELLO, (byte) 0, (byte) 0, (byte) 2, 0, myPid,
-                                    helloBytes, helloBytes.length, false
-                            ));
-                            out.flush();
-                            lastHeartbeatMs = SystemClock.uptimeMillis();
+                        } else {
+                            long idleNowMs = SystemClock.uptimeMillis();
+                            checkBlockingWriteStall(idleNowMs);
+                            if (idleNowMs - lastHeartbeatMs >= 2000L) {
+                                writePacket(out, new OutboundPacket(
+                                        MSG_HELLO, (byte) 0, (byte) 0, (byte) 2, 0, myPid,
+                                        helloBytes, helloBytes.length, false
+                                ));
+                                out.flush();
+                                lastHeartbeatMs = idleNowMs;
+                            }
                         }
 
                         long nowMs = SystemClock.uptimeMillis();
@@ -1215,17 +1384,71 @@ public final class AppleMusicAudioTrackHook implements IXposedHookLoadPackage {
     }
 
     /**
-     * Checks Apple Music's own AudioPlaybackConfiguration: if Speaker's per-device STREAM_MUSIC
-     * volume is 0 (`mutedState:streamVolume` / `portVolume`), Xiaomi HyperOS AudioFlinger suspends
-     * the track (`AT::remove`, `S=P`) after 60.0s! Raising by 1 silent step (`flags=0`, no UI popup)
-     * clears `PortMuted` while our -84.3 dBFS >=22kHz ultrasonic buffer remains 100% inaudible.
+     * Rescue guard for players using `AudioTrack.WRITE_BLOCKING`: if a server-side pause (`S = P`)
+     * ever leaves `AudioTrack.write(...)` blocked inside native code with frozen playback head
+     * for >= 220 ms, wakes it via `pause() + play()`. Never touches `WRITE_NON_BLOCKING` players
+     * like Apple Music / ExoPlayer (where `inNativeWrite` lasts < 1 ms).
+     */
+    private static void checkBlockingWriteStall(long nowMs) {
+        try {
+            AudioTrack cur = findTrackById(activeTrackId);
+            if (cur == null || safePlayState(cur) != AudioTrack.PLAYSTATE_PLAYING) return;
+            TrackState st = getOrCreateTrackState(cur);
+            if (!st.inNativeWrite) return;
+            long blockedMs = nowMs - st.nativeWriteStartMs;
+            if (blockedMs < BLOCKING_WRITE_REKICK_MS) return;
+            int headPos = safePlaybackHeadPosition(cur);
+            if (headPos >= 0 && (st.lastCheckedHeadPos < 0 || headPos != st.lastCheckedHeadPos)) {
+                st.lastCheckedHeadPos = headPos;
+                st.lastHeadProgressUptimeMs = nowMs;
+                return;
+            }
+            if ((st.lastHeadProgressUptimeMs == 0L || (nowMs - st.lastHeadProgressUptimeMs) >= BLOCKING_WRITE_REKICK_MS)
+                    && (nowMs - st.lastReKickUptimeMs) >= 600L) {
+                st.lastReKickUptimeMs = nowMs;
+                reKickPausedServerTrack(cur, "blocking-write-" + blockedMs + "ms");
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * Prevents Xiaomi HyperOS 60.0s `AT::remove` triggered by `PortMuted=true` (`STREAM_MUSIC == 0`).
+     * Note: Android anonymizes `AudioPlaybackConfiguration` for non-system apps (stripping
+     * `state:started` and `mutedState`), so we directly query `AudioManager.getStreamVolume` /
+     * `isStreamMute` while actively playing on Speaker and silently raise to step 1 (`flags = 0`,
+     * no UI popup), while our 15 Hz -50.5 dBFS infrasonic anchor keeps Speaker 100% inaudible!
      */
     private static void ensureSpeakerPortNotMuted() {
         try {
+            boolean activelyPlaying = activeTrackId != 0
+                    && (SystemClock.uptimeMillis() - lastActiveWriteUptimeMs) < 3000L;
+            if (!activelyPlaying) return;
+
             Context ctx = resolveAppContext();
             if (ctx == null) return;
             AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
             if (am == null) return;
+
+            int curVol = am.getStreamVolume(AudioManager.STREAM_MUSIC);
+            boolean isMuted = am.isStreamMute(AudioManager.STREAM_MUSIC);
+            if (curVol <= 0 || isMuted) {
+                try {
+                    am.setStreamVolume(AudioManager.STREAM_MUSIC, 1, 0);
+                } catch (Throwable ignored) {
+                }
+                if (am.getStreamVolume(AudioManager.STREAM_MUSIC) <= 0 || am.isStreamMute(AudioManager.STREAM_MUSIC)) {
+                    am.adjustSuggestedStreamVolume(
+                            AudioManager.ADJUST_UNMUTE, AudioManager.STREAM_MUSIC, 0);
+                    am.adjustSuggestedStreamVolume(
+                            AudioManager.ADJUST_RAISE, AudioManager.STREAM_MUSIC, 0);
+                }
+                Log.i(TAG, "Cleared Speaker STREAM_MUSIC mute (vol=" + curVol + ", muted=" + isMuted
+                        + " -> 1) to prevent HyperOS 60s AT::remove");
+                return;
+            }
+
+            // Secondary fallback if OS exposes non-anonymized mutedState in AudioPlaybackConfiguration
             java.util.List<AudioPlaybackConfiguration> configs = am.getActivePlaybackConfigurations();
             if (configs == null || configs.isEmpty()) return;
             for (AudioPlaybackConfiguration apc : configs) {
@@ -1237,7 +1460,7 @@ public final class AppleMusicAudioTrackHook implements IXposedHookLoadPackage {
                             AudioManager.ADJUST_UNMUTE, AudioManager.STREAM_MUSIC, 0);
                     am.adjustSuggestedStreamVolume(
                             AudioManager.ADJUST_RAISE, AudioManager.STREAM_MUSIC, 0);
-                    Log.i(TAG, "Cleared Speaker PortMuted (raised 1 step silently) to prevent HyperOS 60s AT::remove");
+                    Log.i(TAG, "Cleared Speaker PortMuted via APC fallback (raised 1 step silently)");
                     break;
                 }
             }

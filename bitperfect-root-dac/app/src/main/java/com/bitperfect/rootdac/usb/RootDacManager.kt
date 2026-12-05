@@ -209,6 +209,13 @@ class RootDacManager(context: Context) {
 
     private var receiversRegistered = false
     private var telemetryJob: Job? = null
+    private var speakerMuteVerifyJob: Job? = null
+
+    @Volatile
+    private var speakerMuteBumpedForLsp: Boolean = false
+
+    @Volatile
+    private var lastSpeakerUnmuteLogMs: Long = 0L
 
     private val volumeInputFlow = MutableSharedFlow<Double>(
         replay = 0,
@@ -1126,6 +1133,25 @@ class RootDacManager(context: Context) {
             appendLog(1, "LSP", "✓ 锁频完成: $summary (Alt#${hwCfg.altSetting}, 音量=${"%.1f".format(_volumeDb.value)} dB)")
             RootDacService.updateStatus(appContext, summary)
             _telemetry.value = NativeUsbAudioBridge.getTelemetry()
+
+            // Immediately guard against Speaker PortMuted (STREAM_MUSIC == 0 -> HyperOS 60.0s AT::remove),
+            // plus run a one-shot Root dumpsys audio verification 1.5s later for per-device Speaker mute.
+            ensureSpeakerUnmutedForLspOnce()
+            speakerMuteVerifyJob?.cancel()
+            val verifyUid = evt.uid
+            speakerMuteVerifyJob = scope.launch {
+                delay(1500L)
+                val bs = _bridgeState.value
+                if (!bs.active || bs.engineMode != RootCaptureEngineMode.LSPOSED_DIRECT) return@launch
+                if (specSniffer.checkAndClearSpeakerPortMutedViaRoot(verifyUid)) {
+                    speakerMuteBumpedForLsp = true
+                    appendLog(
+                        1,
+                        "LSP-GUARD",
+                        "Root 检测到扬声器独立通道 PortMuted=true，已静默拉至最低档 1 彻底阻止 60s AT::remove (15Hz 次声锚定保持外放 0 漏音)"
+                    )
+                }
+            }
             true
         }
     }
@@ -1228,6 +1254,10 @@ class RootDacManager(context: Context) {
             if (wasActive && pauseMedia) {
                 pauseExternalMediaPlayback()
             }
+
+            speakerMuteVerifyJob?.cancel()
+            speakerMuteVerifyJob = null
+            restoreSpeakerMuteIfBumped()
 
             if (wasActive) {
                 NativeUsbAudioBridge.stopStream()
@@ -1510,6 +1540,7 @@ class RootDacManager(context: Context) {
         telemetryJob = scope.launch {
             var lastReportedUnderruns = 0L
             var lastUnderrunLogAt = 0L
+            var tickCounter = 0
             while (isActive && activeSession != null) {
                 val tel = NativeUsbAudioBridge.getTelemetry()
                 _telemetry.value = tel
@@ -1530,7 +1561,49 @@ class RootDacManager(context: Context) {
                         )
                     }
                 }
+                if ((tickCounter++ and 3) == 0 && tel.streaming) {
+                    val bs = _bridgeState.value
+                    if (bs.active && bs.engineMode == RootCaptureEngineMode.LSPOSED_DIRECT) {
+                        ensureSpeakerUnmutedForLspOnce()
+                    }
+                }
                 delay(250)
+            }
+        }
+    }
+
+    /**
+     * In-process zero-shell guard preventing `PortMuted=true` (`STREAM_MUSIC == 0`) while
+     * LSPosed Direct is actively playing on Built-in Speaker clock anchor. Silently raises to
+     * minimum step 1 (`flags = 0`, no UI popup); automatically restored to 0 on bridge stop.
+     */
+    private fun ensureSpeakerUnmutedForLspOnce() {
+        runCatching {
+            val vol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+            val muted = audioManager.isStreamMute(AudioManager.STREAM_MUSIC)
+            if (vol <= 0 || muted) {
+                audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0)
+                audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, 1, 0)
+                speakerMuteBumpedForLsp = true
+                val now = System.currentTimeMillis()
+                if (now - lastSpeakerUnmuteLogMs >= 10_000L) {
+                    lastSpeakerUnmuteLogMs = now
+                    appendLog(
+                        1,
+                        "LSP-GUARD",
+                        "检测到系统媒体音量为 0 (PortMuted)，已静默拉至最低档 1 防 HyperOS 60s 断流 (15Hz 次声锚定保持外放 0 漏音，停止时自动还原)"
+                    )
+                }
+            }
+        }
+    }
+
+    private fun restoreSpeakerMuteIfBumped() {
+        if (!speakerMuteBumpedForLsp) return
+        speakerMuteBumpedForLsp = false
+        runCatching {
+            if (audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) == 1) {
+                audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0)
             }
         }
     }
