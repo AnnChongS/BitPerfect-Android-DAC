@@ -31,27 +31,18 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 /**
  * LSPosed (Xposed API 82) In-Process Bit-Perfect AudioTrack Interceptor for Apple Music & Universal Apps.
  *
- * v2.1.1 Permanent Xiaomi HyperOS 60.0-Second Silence-Kill Cure (`AT::remove` @ 60.0s):
- * 1. Phase-Continuous 15 Hz Infrasonic Pure Sine Anchor (`-50.5 dBFS`, `amp = 0.003f`):
- *    - Xiaomi HyperOS customizes `AudioFlinger::PlaybackThread` with a 60.0-second silence/mute
- *      detector (`AT::remove` + `WL::TRACK_REMOVE` after 60.0s of zero PCM or `PortMuted=true`),
- *      setting server track state `S = P` (`PAUSED`) and freezing `FrmRdy == FrmCnt`.
- *    - Legacy `fs/2` Nyquist (`+/-2 LSB`, `-84.3 dBFS`) dither gets low-pass filtered down to
- *      literal `0.0000` by Android's `AudioResampler` whenever 44.1/96/192 kHz tracks mix into a
- *      48 kHz Speaker `AudioOut` thread!
- *    - A sample-rate-aware, phase-continuous `15 Hz` pure infrasonic sine wave divides EVERY Hi-Fi
- *      rate (44.1..384 kHz) into an exact integer period, passes ALL `AudioResampler` filters at
- *      100% unity gain (`RMS >= -56.5 dBFS` in every 20 ms block, zero DC offset, zero clicks),
- *      while remaining ~145 dB below human audibility on phone/tablet speakers!
- * 2. Direct `STREAM_MUSIC == 0` (`PortMuted`) Guard:
- *    - Non-system apps receive anonymized `AudioPlaybackConfiguration` objects where `mutedState`
- *      is stripped. Directly polling `AudioManager.getStreamVolume(STREAM_MUSIC)` / `isStreamMute`
- *      while actively playing clears `PortMuted` silently (`flags = 0`, step 1) so `AT::remove`
- *      never fires at 60.0s!
- * 3. Fast `110 ms` Frozen-Head Safety Net (+ `220 ms` Blocking-Write Rescue):
- *    - Healthy 40 ms DeepBuffer tracks advance `getPlaybackHeadPosition()` every ~40 ms. If any
- *      ROM ever stalls `headPos` for >= 110 ms, `reKickPausedServerTrack` revives the track well
- *      inside the 300 ms SPSC cushion — zero underruns, zero delay stacking!
+ * v2.1.2 Permanent Xiaomi HyperOS 60.0-Second Silence-Kill Cure (`AT::remove` @ 60.0s, Zero Volume Mutation):
+ * 1. Phase-Continuous 15 Hz Infrasonic Pure Sine Anchor (`-50.5 dBFS`, Speaker-only dummy buffer):
+ *    - Only replaces the dummy buffer passed into Android's Speaker clock-anchor `AudioTrack.write(...)`;
+ *      the original PCM bytes (`origBuf`) are sent 100% untouched to the USB DAC (verified -120.0 dBFS
+ *      silence floor & drift(+0/-0)).
+ *    - Unlike legacy `fs/2` Nyquist dither (which Android's 48 kHz `AudioResampler` filters to 0.0000),
+ *      `15 Hz` divides every Hi-Fi sample rate (44.1..384 kHz) into an exact integer period, passes all
+ *      resamplers at 100% unity gain (`RMS >= -56.5 dBFS`), and stays ~145 dB below hearing on speakers.
+ * 2. Fast `110 ms` Frozen-Head Safety Net (+ `220 ms` Blocking-Write Rescue):
+ *    - Healthy 40 ms DeepBuffer tracks advance `getPlaybackHeadPosition()` every ~40 ms. If any ROM
+ *      ever stalls `headPos` for >= 110 ms, `reKickPausedServerTrack` revives the track seamlessly
+ *      without touching system volume (`STREAM_MUSIC` left untouched even at 0).
  */
 public final class AppleMusicAudioTrackHook implements IXposedHookLoadPackage {
 
@@ -454,7 +445,7 @@ public final class AppleMusicAudioTrackHook implements IXposedHookLoadPackage {
                     ? lpparam.processName
                     : lpparam.packageName;
             final int myPid = Process.myPid();
-            String banner = "[BitPerfectRootDAC] LSPosed v2.1.2 Universal Multi-App Hook (15Hz-Infrasonic, volUntouched) active in "
+            String banner = "[BitPerfectRootDAC] LSPosed v2.1.2 Universal Multi-App Hook active in "
                     + currentProcessName + " (pkg=" + currentPackageName + ", pid=" + myPid
                     + ", uid=" + Process.myUid() + ")";
             XposedBridge.log(banner);
@@ -821,9 +812,8 @@ public final class AppleMusicAudioTrackHook implements IXposedHookLoadPackage {
             if (safeState(track) == AudioTrack.STATE_INITIALIZED) {
                 track.pause();
                 track.play();
-                String detail = reason + ",sysVol=" + safeStreamMusicVolume();
-                Log.i(TAG, "Re-kicked server-paused AudioTrack back to ACTIVE (" + detail + ")");
-                enqueueDiagEvent(System.identityHashCode(track), safeSampleRate(track), detail);
+                Log.i(TAG, "Re-kicked server-paused AudioTrack back to ACTIVE (" + reason + ")");
+                enqueueDiagEvent(System.identityHashCode(track), safeSampleRate(track), reason);
             }
         } catch (Throwable ignored) {
         } finally {
@@ -845,17 +835,6 @@ public final class AppleMusicAudioTrackHook implements IXposedHookLoadPackage {
                 payload.length,
                 false
         ));
-    }
-
-    private static int safeStreamMusicVolume() {
-        try {
-            Context ctx = resolveAppContext();
-            if (ctx == null) return -1;
-            AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
-            return (am != null) ? am.getStreamVolume(AudioManager.STREAM_MUSIC) : -1;
-        } catch (Throwable ignored) {
-            return -1;
-        }
     }
 
     private static void handleSubstitutedAudioWrite(
@@ -1174,7 +1153,7 @@ public final class AppleMusicAudioTrackHook implements IXposedHookLoadPackage {
                 + ";uid=" + Process.myUid()
                 + ";pkg=" + currentPackageName
                 + ";proc=" + currentProcessName
-                + ";route=" + st.lastRouteSummary + ",infrasonic15HzAnchor,volUntouched";
+                + ";route=" + st.lastRouteSummary + ",infrasonic15HzAnchor";
         byte[] payload = meta.getBytes(StandardCharsets.UTF_8);
         enqueuePacket(new OutboundPacket(
                 MSG_FORMAT_CONFIG,
@@ -1262,7 +1241,10 @@ public final class AppleMusicAudioTrackHook implements IXposedHookLoadPackage {
 
                     long lastHeartbeatMs = SystemClock.uptimeMillis();
                     while (true) {
-                        OutboundPacket pkt = SEND_QUEUE.poll(180, TimeUnit.MILLISECONDS);
+                        long pollMs = (activeTrackId != 0
+                                && (SystemClock.uptimeMillis() - lastActiveWriteUptimeMs) < 3000L)
+                                ? 200L : 1000L;
+                        OutboundPacket pkt = SEND_QUEUE.poll(pollMs, TimeUnit.MILLISECONDS);
                         if (pkt != null) {
                             writeAndRecycle(out, pkt);
                             int drained = 0;

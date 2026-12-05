@@ -393,7 +393,7 @@ class LspDirectServer(
                         }
 
                         val nowElapMs = SystemClock.elapsedRealtime()
-                        if (nowElapMs - lastHealthLogMs >= 15_000L) {
+                        if (nowElapMs - lastHealthLogMs >= 60_000L) {
                             lastHealthLogMs = nowElapMs
                             val tel = NativeUsbAudioBridge.getTelemetry()
                             if (tel.streaming) {
