@@ -1,0 +1,67 @@
+name: Bug Report / Platform Compatibility Feedback
+description: Report a bug or share real-device test results (e.g. MediaTek Dimensity, Exynos Root, Tensor, XRING, Snapdragon)
+title: "[Bug / Device]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve **BitPerfect Android DAC Suite**!
+        Please use the in-app **"Copy Sanitized Log (Issue)" / 「复制脱敏日志 (Issue)」** button in the **Logs** tab — it automatically redacts non-mainstream app names/packages, MAC/IP/BT names, UID/PID, and memory pointers, and folds repetitive heartbeat lines.
+
+  - type: dropdown
+    id: edition
+    attributes:
+      label: App Edition / 应用版本
+      options:
+        - BitPerfect Root DAC (Root + LSPosed)
+        - BitPerfect USB Bridge (Zero-Root / Shizuku)
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: App Version / 软件版本号
+      placeholder: "e.g. v1.1.0 / v1.1.1-beta2"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: soc
+    attributes:
+      label: SoC Platform / 手机芯片平台
+      options:
+        - Qualcomm Snapdragon (高通骁龙)
+        - Xiaomi XRING (小米玄戒)
+        - MediaTek Dimensity (联发科天玑)
+        - Samsung Exynos (三星猎户座)
+        - Google Tensor
+        - Other / 其他
+    validations:
+      required: true
+
+  - type: input
+    id: hardware
+    attributes:
+      label: Device Model, Android Version & USB DAC / 机型、系统版本与小尾巴型号
+      placeholder: "e.g. Xiaomi Pad 7 Ultra / Android 17 (HyperOS) / MOONDROP Quark2"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What Happened & Steps to Reproduce / 问题描述与复现步骤
+      placeholder: "Describe what you observed (e.g. no sound, stutter, latency, USB disconnect, or confirm working cleanly on an untested SoC)..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized Diagnostic Log / 脱敏诊断日志
+      description: Paste directly from in-app "Copy Sanitized Log (Issue)" or "Sanitized Snapshot". Please do a quick check before submitting.
+      placeholder: "Paste sanitized report here..."
+    validations:
+      required: false

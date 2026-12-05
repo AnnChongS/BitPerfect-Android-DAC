@@ -201,6 +201,14 @@ class MainActivity : ComponentActivity() {
                     onVolumeChangeFinished = { usbDacManager.commitHardwareVolumeDb() },
                     onBufferMsChange = { ms -> usbDacManager.setBufferDurationMs(ms) },
                     onClearLogs = { usbDacManager.clearLogs() },
+                    onCopySanitizedLogs = {
+                        val sanitized = usbDacManager.formatSanitizedLogsForIssue()
+                        copyToClipboard(
+                            "BitPerfect Issue Logs",
+                            sanitized,
+                            currentStrings().toastSanitizedLogsCopied
+                        )
+                    },
                     onCopyLogs = {
                         val allLogs = usbDacManager.formatAllLogs()
                         copyToClipboard("BitPerfect Real-Time Logs", allLogs, currentStrings().toastLogsCopied)

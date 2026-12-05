@@ -43,6 +43,7 @@ import com.bitperfect.usbbridge.shizuku.ShizukuConnectionState
 import com.bitperfect.usbbridge.shizuku.ShizukuController
 import com.bitperfect.usbbridge.shizuku.ShizukuSpecSniffer
 import com.bitperfect.usbbridge.shizuku.SnifferStatus
+import com.bitperfect.usbbridge.util.IssueLogSanitizer
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
@@ -653,6 +654,45 @@ class UsbDacManager(context: Context) {
         }
     }
 
+    private fun collectSensitiveAppLabels(): List<String> {
+        return buildList {
+            _selectedApp.value?.label?.let { add(it) }
+            _trackedPlayer.value?.label?.let { add(it) }
+            _bridgeState.value.sourceSpec?.appLabel?.let { add(it) }
+        }
+    }
+
+    fun formatSanitizedLogsForIssue(): String {
+        val rawLines = _logs.value.map { entry ->
+            val lvl = when (entry.level) {
+                0 -> "D"
+                1 -> "I"
+                2 -> "W"
+                else -> "E"
+            }
+            "${entry.timestamp} [$lvl/${entry.source}] ${entry.message}"
+        }
+        val dacSummary = activeSession?.profile?.let { p ->
+            "${p.productName} (${p.manufacturer.ifBlank { "USB" }}) | VID:PID=${p.vidPidHex} | ${p.uacVersion} | ${p.usbSpeed}"
+        } ?: _discoveredDevices.value.firstOrNull()?.let { d ->
+            "${d.displayName} | VID:PID=${d.vidPid} (${d.topologyInfo.topology.name})"
+        } ?: "none"
+        val modeSummary = "${_operatingMode.value.shortLabel} / ${_captureScopeMode.value.name} | Buffer=${_bufferDurationMs.value}ms | BitDepth=${_preferredBridgeBitDepth.value}-bit | active=${_bridgeState.value.active}"
+        val header = IssueLogSanitizer.EnvironmentHeader(
+            edition = "BitPerfect USB Bridge",
+            versionName = BuildConfig.VERSION_NAME,
+            versionCode = BuildConfig.VERSION_CODE,
+            socSummary = socProfile.diagnosticSummary(),
+            dacSummary = dacSummary,
+            modeSummary = modeSummary
+        )
+        return IssueLogSanitizer.buildSanitizedIssueReport(
+            header = header,
+            rawLines = rawLines,
+            extraSensitiveLabels = collectSensitiveAppLabels()
+        )
+    }
+
     // -------------------------------------------------------------------------
     // Universal Multi-Player Scope & App Picker Management
     // -------------------------------------------------------------------------
@@ -1154,7 +1194,8 @@ class UsbDacManager(context: Context) {
             fullText.lineSequence().take(100).forEach { line ->
                 if (line.isNotBlank()) appendLog(0, "DIAG", line)
             }
-            onReady?.invoke(fullText)
+            val sanitized = IssueLogSanitizer.sanitizeSnapshot(fullText, collectSensitiveAppLabels())
+            onReady?.invoke(sanitized)
         }
     }
 

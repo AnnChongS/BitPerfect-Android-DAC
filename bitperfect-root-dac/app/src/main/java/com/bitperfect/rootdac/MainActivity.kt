@@ -174,6 +174,14 @@ class MainActivity : ComponentActivity() {
                     onVolumeChangeFinished = { rootDacManager.commitHardwareVolumeDb() },
                     onBufferMsChange = { ms -> rootDacManager.setBufferDurationMs(ms) },
                     onClearLogs = { rootDacManager.clearLogs() },
+                    onCopySanitizedLogs = {
+                        val sanitized = rootDacManager.formatSanitizedLogsForIssue()
+                        copyToClipboard(
+                            "BitPerfect Root DAC Issue Logs",
+                            sanitized,
+                            currentStrings().toastSanitizedLogsCopied
+                        )
+                    },
                     onCopyLogs = {
                         val allLogs = rootDacManager.formatAllLogs()
                         copyToClipboard("BitPerfect Root DAC Logs", allLogs, currentStrings().toastLogsCopied)

@@ -45,6 +45,7 @@ import com.bitperfect.rootdac.root.XringAdspBypassHelper
 import com.bitperfect.rootdac.root.XringBypassState
 import com.bitperfect.rootdac.root.XringBypassStatus
 import com.bitperfect.rootdac.service.RootDacService
+import com.bitperfect.rootdac.util.IssueLogSanitizer
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
@@ -488,6 +489,50 @@ class RootDacManager(context: Context) {
         }
     }
 
+    private fun collectSensitiveAppLabels(): List<String> {
+        return buildList {
+            _selectedApp.value?.label?.let { add(it) }
+            _trackedPlayer.value?.label?.let { add(it) }
+            _bridgeState.value.sourceSpec?.appLabel?.let { add(it) }
+        }
+    }
+
+    fun formatSanitizedLogsForIssue(): String {
+        val rawLines = _logs.value.map { entry ->
+            val lvl = when (entry.level) {
+                0 -> "D"
+                1 -> "I"
+                2 -> "W"
+                else -> "E"
+            }
+            "${entry.timestamp} [$lvl/${entry.source}] ${entry.message}"
+        }
+        val dacSummary = activeSession?.profile?.let { p ->
+            "${p.productName} (${p.manufacturer.ifBlank { "USB" }}) | VID:PID=${p.vidPidHex} | ${p.uacVersion} | ${p.usbSpeed}"
+        } ?: _discoveredDevices.value.firstOrNull()?.let { d ->
+            "${d.displayName} | VID:PID=${d.vidPid} (unclaimed)"
+        } ?: "none"
+        val bitStr = when (_preferredBridgeBitDepth.value) {
+            0 -> "Auto"
+            32 -> "32-bit"
+            else -> "24-bit"
+        }
+        val modeSummary = "${_engineMode.value.name} / ${_captureScopeMode.value.name} | Buffer=${_bufferDurationMs.value}ms | BitDepth=$bitStr | active=${_bridgeState.value.active}"
+        val header = IssueLogSanitizer.EnvironmentHeader(
+            edition = "BitPerfect Root DAC",
+            versionName = BuildConfig.VERSION_NAME,
+            versionCode = BuildConfig.VERSION_CODE,
+            socSummary = socProfile.diagnosticSummary(),
+            dacSummary = dacSummary,
+            modeSummary = modeSummary
+        )
+        return IssueLogSanitizer.buildSanitizedIssueReport(
+            header = header,
+            rawLines = rawLines,
+            extraSensitiveLabels = collectSensitiveAppLabels()
+        )
+    }
+
     // -------------------------------------------------------------------------
     // Universal Multi-Player Scope & App Picker Management
     // -------------------------------------------------------------------------
@@ -638,7 +683,11 @@ class RootDacManager(context: Context) {
         }
         appendLog(1, "DIAG", diagHeader.replace('\n', ' '))
         val uid = resolveEffectiveTargetUid() ?: _trackedPlayer.value?.uid
-        specSniffer.dumpDiagnosticSnapshot(headerLine = diagHeader, targetUid = uid, onReady = onReady)
+        val sensitiveLabels = collectSensitiveAppLabels()
+        specSniffer.dumpDiagnosticSnapshot(headerLine = diagHeader, targetUid = uid) { rawSnapshot ->
+            val sanitized = IssueLogSanitizer.sanitizeSnapshot(rawSnapshot, sensitiveLabels)
+            onReady?.invoke(sanitized)
+        }
     }
 
     fun setEngineMode(mode: RootCaptureEngineMode) {

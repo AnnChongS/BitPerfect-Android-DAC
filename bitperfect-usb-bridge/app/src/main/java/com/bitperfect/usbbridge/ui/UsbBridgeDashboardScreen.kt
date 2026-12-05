@@ -175,6 +175,7 @@ fun UsbBridgeDashboardScreen(
     onVolumeChangeFinished: () -> Unit,
     onBufferMsChange: (Int) -> Unit,
     onClearLogs: () -> Unit,
+    onCopySanitizedLogs: () -> Unit,
     onCopyLogs: () -> Unit,
     onCopyReport: (String) -> Unit
 ) {
@@ -327,6 +328,7 @@ fun UsbBridgeDashboardScreen(
                     telemetry = telemetry,
                     selectedPreset = selectedPreset,
                     connectionState = connectionState,
+                    onCopySanitizedLogs = onCopySanitizedLogs,
                     onCopyLogs = onCopyLogs,
                     onDumpSnapshot = onDumpAndCopySnapshot,
                     onClearLogs = onClearLogs,
@@ -2145,6 +2147,7 @@ private fun WorkbenchCard(
     telemetry: StreamTelemetry,
     selectedPreset: SineTestPreset,
     connectionState: DacConnectionState,
+    onCopySanitizedLogs: () -> Unit,
     onCopyLogs: () -> Unit,
     onDumpSnapshot: () -> Unit,
     onClearLogs: () -> Unit,
@@ -2170,12 +2173,27 @@ private fun WorkbenchCard(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     UniformButton(
+                        text = s.btnCopySanitizedLogs,
+                        onClick = onCopySanitizedLogs,
+                        height = 36.dp,
+                        style = BtnStyle.Primary,
+                        modifier = Modifier.weight(1.35f)
+                    )
+                    UniformButton(
                         text = s.btnCopyLogs,
                         onClick = onCopyLogs,
-                        height = 34.dp,
-                        style = BtnStyle.Secondary,
-                        modifier = Modifier.weight(1f)
+                        height = 36.dp,
+                        style = BtnStyle.Ghost,
+                        modifier = Modifier.weight(0.95f)
                     )
+                }
+
+                Spacer(modifier = Modifier.height(6.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     UniformButton(
                         text = s.btnSnapshot,
                         onClick = onDumpSnapshot,
@@ -2188,9 +2206,19 @@ private fun WorkbenchCard(
                         onClick = onClearLogs,
                         height = 34.dp,
                         style = BtnStyle.Ghost,
-                        modifier = Modifier.width(68.dp)
+                        modifier = Modifier.width(76.dp)
                     )
                 }
+
+                Spacer(modifier = Modifier.height(6.dp))
+
+                Text(
+                    text = s.logPrivacyHint,
+                    color = TextMuted,
+                    fontSize = 10.5.sp,
+                    lineHeight = 14.sp,
+                    style = TightTextStyle
+                )
 
                 Spacer(modifier = Modifier.height(8.dp))
 
