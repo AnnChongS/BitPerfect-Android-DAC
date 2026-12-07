@@ -302,7 +302,7 @@ object NativeUsbAudioBridge {
     private var cachedTargetBufferMs: Int = 300
 
     fun setBufferDurationMs(bufferMs: Int) {
-        val clamped = bufferMs.coerceIn(60, 600)
+        val clamped = bufferMs.coerceIn(40, 600)
         cachedTargetBufferMs = clamped
         nativeSetBufferDurationMs(clamped)
     }

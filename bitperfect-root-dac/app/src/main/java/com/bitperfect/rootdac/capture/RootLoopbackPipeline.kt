@@ -3,6 +3,7 @@ package com.bitperfect.rootdac.capture
 import android.content.Context
 import android.media.AudioFormat
 import android.os.Process as AndroidProcess
+import android.os.SystemClock
 import com.bitperfect.rootdac.nativebridge.NativeUsbAudioBridge
 import com.bitperfect.rootdac.root.RootLoopbackDaemon
 import java.io.BufferedInputStream
@@ -62,7 +63,7 @@ class RootLoopbackPipeline(
         targetUid: Int?,
         sampleRate: Int,
         lowLatencyMode: Boolean = false,
-        onCaptureThreadStarted: (tid: Int) -> Unit,
+        onCaptureThreadsStarted: (daemonTid: Int, pipeTid: Int) -> Unit,
         onFatalError: (String) -> Unit
     ): Result<ActiveCaptureConfig> {
         stopCapture()
@@ -133,7 +134,7 @@ class RootLoopbackPipeline(
                 handshakeLatch = handshakeLatch,
                 handshakeResult = handshakeResult,
                 lastErrLine = lastErrLine,
-                onCaptureThreadStarted = onCaptureThreadStarted,
+                onCaptureThreadsStarted = onCaptureThreadsStarted,
                 onFatalError = onFatalError
             )
         }, "BP_RootPcmPipe")
@@ -206,21 +207,23 @@ class RootLoopbackPipeline(
         handshakeLatch: CountDownLatch,
         handshakeResult: AtomicReference<Result<ActiveCaptureConfig>?>,
         lastErrLine: AtomicReference<String>,
-        onCaptureThreadStarted: (tid: Int) -> Unit,
+        onCaptureThreadsStarted: (daemonTid: Int, pipeTid: Int) -> Unit,
         onFatalError: (String) -> Unit
     ) {
         try {
             AndroidProcess.setThreadPriority(AndroidProcess.THREAD_PRIORITY_URGENT_AUDIO)
         } catch (_: Throwable) {}
+        val pipeTid = AndroidProcess.myTid()
 
         var totalReads = 0L
         var misalignedReads = 0L
         var maxReadGapMs = 0L
+        var winMaxReadGapMs = 0L
         var lastReadEndNs = 0L
         var handshakeDone = false
 
         try {
-            val input = BufferedInputStream(proc.inputStream, 65536)
+            val input = BufferedInputStream(proc.inputStream, 16384)
 
             // Sync on 4-byte "BPPH" handshake magic
             syncToMagic(input, RootLoopbackDaemon.MAGIC_HEADER)
@@ -251,22 +254,24 @@ class RootLoopbackPipeline(
             handshakeDone = true
             handshakeLatch.countDown()
 
-            val scopeTag = targetUid?.let { "单应用 UID=$it" } ?: "全局媒体/音游追踪"
-            val latTag = if (lowLatencyMode) "音游低延迟" else "Hi-Fi 抗抖动"
+            val scopeTag = targetUid?.let { "单应用 UID=$it" } ?: "全局媒体/游戏追踪"
+            val latTag = if (lowLatencyMode) "恒定低延迟 PLL" else "Hi-Fi 抗抖动"
             onLog(
                 1,
                 "Root 独占环回已就绪: $scopeTag | $actualRate Hz | $latTag | ${cfg.encodingName} | " +
-                    "AudioRecordBuf=${recordBufBytes}B | daemonTid=$daemonCaptureTid (无 DEEP_BUFFER / 扬声器静音)"
+                    "AudioRecordBuf=${recordBufBytes}B | daemonTid=$daemonCaptureTid, pipeTid=$pipeTid (无 DEEP_BUFFER / 扬声器静音)"
             )
-            if (daemonCaptureTid > 0) {
-                onCaptureThreadStarted(daemonCaptureTid)
-            }
+            onCaptureThreadsStarted(daemonCaptureTid, pipeTid)
 
             var directBuf = ByteBuffer.allocateDirect(65536).order(ByteOrder.nativeOrder())
             var readScratch = ByteArray(65536)
             val frameHdr = ByteArray(8)
             var consecutiveZeroBlocks = 0
             var warnedSilence = false
+            val silenceWarnThreshold = if (lowLatencyMode) 720 else 360
+            var lastHealthElapMs = SystemClock.elapsedRealtime()
+            var winSpscMinMs = Double.POSITIVE_INFINITY
+            var winSpscMaxMs = 0.0
 
             while (running.get()) {
                 val readStartNs = System.nanoTime()
@@ -292,6 +297,7 @@ class RootLoopbackPipeline(
                 if (lastReadEndNs != 0L) {
                     val gapMs = (nowNs - lastReadEndNs) / 1_000_000L
                     if (gapMs > maxReadGapMs) maxReadGapMs = gapMs
+                    if (gapMs > winMaxReadGapMs) winMaxReadGapMs = gapMs
                 }
                 lastReadEndNs = nowNs
 
@@ -313,6 +319,12 @@ class RootLoopbackPipeline(
                     captureFormatCode = nativeFmtCode
                 )
 
+                val liveBufMs = NativeUsbAudioBridge.getBufferedDurationMs()
+                if (totalReads > 12L && liveBufMs > 0.0) {
+                    if (liveBufMs < winSpscMinMs) winSpscMinMs = liveBufMs
+                    if (liveBufMs > winSpscMaxMs) winSpscMaxMs = liveBufMs
+                }
+
                 if (totalReads <= 3L) {
                     val tel = NativeUsbAudioBridge.getTelemetry()
                     val sampleStr = if (nativeFmtCode == NativeUsbAudioBridge.CAPTURE_FMT_FLOAT32_LE && alignedBytes >= 8) {
@@ -326,25 +338,38 @@ class RootLoopbackPipeline(
                             "sample0=($sampleStr), spscWritten=${writtenSpscBytes}B, " +
                             "SPSC=${"%.1f".format(tel.bufferFillPercent)}% (${"%.1f".format(tel.bufferedMs)}/${tel.targetBufferMs}ms)"
                     )
-                } else if (totalReads % 250L == 0L) {
-                    val tel = NativeUsbAudioBridge.getTelemetry()
-                    onLog(
-                        1,
-                        "[CAP-HEALTH] reads=$totalReads (maxGap=${maxReadGapMs}ms, misalign=$misalignedReads) | " +
-                            "SPSC=${"%.1f".format(tel.bufferedMs)}/${tel.targetBufferMs}ms (min=${"%.1f".format(tel.minBufferedMs)}ms, ${"%.0f".format(tel.bufferFillPercent)}%) | " +
-                            "USB(pkts=${tel.packetsSubmitted}, err=${tel.transferErrors}, underrun=${tel.underruns}, maxGap=${"%.1f".format(tel.maxUsbGapMs)}ms) | " +
-                            "zeroDrops(runs=${tel.zeroDropoutRuns}, blks=${tel.zeroDropoutBlocks}) | " +
-                            "drift(+${tel.driftInsertedFrames}/-${tel.driftDroppedFrames}) | peak=${"%.1f".format(tel.peakDbfs)}dBFS"
-                    )
+                } else {
+                    val nowElapMs = SystemClock.elapsedRealtime()
+                    if (nowElapMs - lastHealthElapMs >= 10_000L) {
+                        lastHealthElapMs = nowElapMs
+                        val tel = NativeUsbAudioBridge.getTelemetry()
+                        val winStr = if (winSpscMinMs <= winSpscMaxMs) {
+                            val span = winSpscMaxMs - winSpscMinMs
+                            "win=${"%.1f".format(winSpscMinMs)}..${"%.1f".format(winSpscMaxMs)}ms Δ=${"%.1f".format(span)}ms"
+                        } else {
+                            "min=${"%.1f".format(tel.minBufferedMs)}ms"
+                        }
+                        onLog(
+                            1,
+                            "[CAP-HEALTH] reads=$totalReads (winGap=${winMaxReadGapMs}ms, maxGap=${maxReadGapMs}ms) | " +
+                                "SPSC=${"%.1f".format(tel.bufferedMs)}/${tel.targetBufferMs}ms ($winStr) | " +
+                                "USB(pkts=${tel.packetsSubmitted}, err=${tel.transferErrors}, underrun=${tel.underruns}, maxGap=${"%.1f".format(tel.maxUsbGapMs)}ms) | " +
+                                "zeroDrops(runs=${tel.zeroDropoutRuns}, blks=${tel.zeroDropoutBlocks}) | " +
+                                "drift(+${tel.driftInsertedFrames}/-${tel.driftDroppedFrames}) | peak=${"%.1f".format(tel.peakDbfs)}dBFS"
+                        )
+                        winMaxReadGapMs = 0L
+                        winSpscMinMs = Double.POSITIVE_INFINITY
+                        winSpscMaxMs = 0.0
+                    }
                 }
 
                 if (!warnedSilence && isAllZero(readScratch, alignedBytes)) {
                     consecutiveZeroBlocks++
-                    if (consecutiveZeroBlocks == 180) {
+                    if (consecutiveZeroBlocks == silenceWarnThreshold) {
                         warnedSilence = true
                         onLog(
                             2,
-                            "提示: Root 独占环回已连续收到静音。请确认目标音乐或音游应用正在播放（如刚启动直通，可暂停再播放或切一首歌触发音轨重路由）。"
+                            "提示: Root 独占环回已连续收到静音。请确认目标音乐或游戏应用正在播放（如刚启动直通，可暂停再播放或切一首歌触发音轨重路由）。"
                         )
                     }
                 } else if (consecutiveZeroBlocks > 0) {

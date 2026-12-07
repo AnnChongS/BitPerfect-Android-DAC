@@ -117,7 +117,7 @@ private val SINE_PRESETS = listOf(
     SineTestPreset(192000, 24, "192 kHz")
 )
 
-private val BUFFER_PRESETS_MS = listOf(60, 150, 250, 300, 400)
+private val BUFFER_PRESETS_MS = listOf(40, 60, 150, 300, 400)
 
 @Composable
 fun RootDacDashboardScreen(

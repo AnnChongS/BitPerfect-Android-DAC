@@ -277,6 +277,12 @@ class RootDacManager(context: Context) {
     private val _volumeDb = MutableStateFlow(0.0)
     val volumeDb: StateFlow<Double> = _volumeDb.asStateFlow()
 
+    @Volatile
+    private var lspBufferDurationMs: Int = 300
+
+    @Volatile
+    private var loopbackBufferDurationMs: Int = 60
+
     private val _bufferDurationMs = MutableStateFlow(300)
     val bufferDurationMs: StateFlow<Int> = _bufferDurationMs.asStateFlow()
 
@@ -693,9 +699,16 @@ class RootDacManager(context: Context) {
     fun setEngineMode(mode: RootCaptureEngineMode) {
         if (_engineMode.value == mode) return
         _engineMode.value = mode
+        val nextBufMs = if (mode == RootCaptureEngineMode.LSPOSED_DIRECT) {
+            lspBufferDurationMs
+        } else {
+            loopbackBufferDurationMs
+        }
+        _bufferDurationMs.value = nextBufMs
+        NativeUsbAudioBridge.setBufferDurationMs(nextBufMs)
         val modeLabel = when (mode) {
-            RootCaptureEngineMode.LSPOSED_DIRECT -> "LSPosed 源码直截 (全应用真 16/24/32-bit · 192kHz)"
-            RootCaptureEngineMode.ROOT_SUBMIX_LOOPBACK -> "Root 免 LSPosed 环回 (全应用/音游 · 0 外放漏音)"
+            RootCaptureEngineMode.LSPOSED_DIRECT -> "LSPosed 源码直截 (全应用真 16/24/32-bit · 192kHz · ${nextBufMs}ms)"
+            RootCaptureEngineMode.ROOT_SUBMIX_LOOPBACK -> "Root 免 LSPosed 环回 (全应用/视频·游戏 · ${nextBufMs}ms 低延迟 · 0 外放漏音)"
         }
         appendLog(1, "KT", "已切换捕获引擎 -> $modeLabel")
         if (_bridgeState.value.active) {
@@ -1169,8 +1182,24 @@ class RootDacManager(context: Context) {
             targetUid = targetUid,
             sampleRate = hwCfg.dacSampleRate,
             lowLatencyMode = lowLatency,
-            onCaptureThreadStarted = { capTid ->
-                appendLog(1, "KT", "RootLoopback 捕获线程已启动 (tid=$capTid, lowLatency=$lowLatency)")
+            onCaptureThreadsStarted = { daemonTid, pipeTid ->
+                appendLog(1, "KT", "RootLoopback 捕获线程已启动 (daemonTid=$daemonTid, pipeTid=$pipeTid, lowLatency=$lowLatency)")
+                if (daemonTid > 0) {
+                    specSniffer.elevateThreadToSchedFifo(
+                        tid = daemonTid,
+                        priority = 46,
+                        label = "ROOT_CAP",
+                        isIsoThread = false
+                    )
+                }
+                if (pipeTid > 0) {
+                    specSniffer.elevateThreadToSchedFifo(
+                        tid = pipeTid,
+                        priority = 45,
+                        label = "ROOT_PIPE",
+                        isIsoThread = false
+                    )
+                }
             },
             onFatalError = { errMsg ->
                 scope.launch {
@@ -1200,7 +1229,7 @@ class RootDacManager(context: Context) {
             submixRateCapped = submixRateCapped,
             reconfigureCount = _bridgeState.value.reconfigureCount + 1,
             statusMessage = "Root 环回运行中 · ${capCfg.sampleRate / 1000.0} kHz" +
-                if (lowLatency) " · 音游低延迟" else ""
+                if (lowLatency) " · 恒定低延迟" else ""
         )
         _bridgeState.value = updated
 
@@ -1386,9 +1415,14 @@ class RootDacManager(context: Context) {
     }
 
     fun setBufferDurationMs(ms: Int) {
-        val clamped = ms.coerceIn(60, 600)
+        val clamped = ms.coerceIn(40, 600)
         val prevLowLat = _bufferDurationMs.value <= LOW_LATENCY_THRESHOLD_MS
         val nextLowLat = clamped <= LOW_LATENCY_THRESHOLD_MS
+        if (_engineMode.value == RootCaptureEngineMode.LSPOSED_DIRECT) {
+            lspBufferDurationMs = clamped
+        } else {
+            loopbackBufferDurationMs = clamped
+        }
         _bufferDurationMs.value = clamped
         scope.launch {
             NativeUsbAudioBridge.setBufferDurationMs(clamped)
@@ -1399,7 +1433,7 @@ class RootDacManager(context: Context) {
                 appendLog(
                     1,
                     "KT",
-                    if (nextLowLat) "已切换至 60ms 音游低延迟模式，正在重配置管线..."
+                    if (nextLowLat) "已切换至 ${clamped}ms 恒定低延迟模式，正在重配置管线..."
                     else "已切回 ${clamped}ms Hi-Fi 抗抖动模式，正在重配置管线..."
                 )
                 if (state.engineMode == RootCaptureEngineMode.LSPOSED_DIRECT) {

@@ -135,7 +135,7 @@ bool UsbIsoStreamer::start(
             numIsoPacketsPerUrb_ = lowLatencyMode ? 2 : 4; // 12ms or 24ms on Full-Speed
         }
     } else {
-        activeOutUrbs_ = kNumOutUrbs;
+        activeOutUrbs_ = lowLatencyMode ? 8 : kNumOutUrbs; // 16ms low-latency or 48ms Hi-Fi on Qualcomm
         if (pacer_.isHighSpeed()) {
             if (pacer_.intervalsPerSec() >= 8000u) {
                 numIsoPacketsPerUrb_ = lowLatencyMode ? 16 : 32; // 2.0ms or 4.0ms per URB

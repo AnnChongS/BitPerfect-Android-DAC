@@ -11,7 +11,6 @@ import android.media.MediaRecorder;
 import android.os.Looper;
 import android.os.Process;
 
-import java.io.BufferedOutputStream;
 import java.io.FileDescriptor;
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -309,11 +308,11 @@ public final class RootLoopbackDaemon {
             }
             int bufBytes;
             if (lowLatencyMode) {
-                int target40ms = ((sampleRate * frameBytes) / 25 / frameBytes) * frameBytes;
-                bufBytes = Math.max(minBuf * 2, target40ms);
+                int target20ms = ((sampleRate * frameBytes) / 50 / frameBytes) * frameBytes;
+                bufBytes = Math.max(minBuf, target20ms);
             } else {
-                int target200ms = ((sampleRate * frameBytes) / 5 / frameBytes) * frameBytes;
-                bufBytes = Math.max(minBuf * 4, target200ms);
+                int target120ms = ((sampleRate * frameBytes * 3) / 25 / frameBytes) * frameBytes;
+                bufBytes = Math.max(minBuf * 2, target120ms);
             }
 
             AudioRecord.Builder rb = new AudioRecord.Builder()
@@ -398,8 +397,9 @@ public final class RootLoopbackDaemon {
     }
 
     public static void main(String[] args) {
-        // Reserve raw binary stdout BEFORE any Android framework call can print to System.out!
-        final OutputStream rawOut = new BufferedOutputStream(new FileOutputStream(FileDescriptor.out), 32768);
+        // Reserve raw unbuffered binary stdout BEFORE any Android framework call can print to System.out!
+        // Single combined write(packetBuf, 0, 8 + aligned) avoids BufferedOutputStream overhead & double syscalls.
+        final OutputStream rawOut = new FileOutputStream(FileDescriptor.out);
         System.setOut(System.err);
 
         if (args == null || args.length < 2) {
@@ -574,14 +574,14 @@ public final class RootLoopbackDaemon {
                     int capTid = Process.myTid();
                     int actualRate = finalRecord.getSampleRate();
                     int frameBytes = finalFmt.bytesPerSample * CHANNELS;
-                    // 10ms chunk for 60ms rhythm-game low-latency mode; 20ms chunk for Hi-Fi mode
-                    int chunkFrames = Math.max(128, lowLatencyMode ? (actualRate / 100) : (actualRate / 50));
+                    // 5ms chunk (240 frames @ 48kHz, <4KB atomic pipe write) for low-latency mode;
+                    // 10ms chunk for Hi-Fi mode (cuts sawtooth jitter in half vs legacy 20ms chunks).
+                    int chunkFrames = Math.max(128, lowLatencyMode ? (actualRate / 200) : (actualRate / 100));
                     int chunkBytes = chunkFrames * frameBytes;
 
                     ByteBuffer directBuf = ByteBuffer.allocateDirect(chunkBytes).order(ByteOrder.LITTLE_ENDIAN);
-                    byte[] payloadBuf = new byte[chunkBytes];
+                    byte[] packetBuf = new byte[8 + chunkBytes];
                     byte[] header20 = new byte[20];
-                    byte[] frameHdr8 = new byte[8];
 
                     finalRecord.startRecording();
                     logErr("RootLoopback capture ACTIVE (tid=" + capTid + ", rate=" + actualRate
@@ -594,7 +594,6 @@ public final class RootLoopbackDaemon {
                     writeLeInt(header20, 12, finalBufBytes);
                     writeLeInt(header20, 16, capTid);
                     rawOut.write(header20);
-                    rawOut.flush();
 
                     while (sRunning.get()) {
                         directBuf.clear();
@@ -602,13 +601,11 @@ public final class RootLoopbackDaemon {
                         if (bytesRead > 0) {
                             int aligned = (bytesRead / frameBytes) * frameBytes;
                             if (aligned > 0) {
+                                writeLeInt(packetBuf, 0, MAGIC_DATA);
+                                writeLeInt(packetBuf, 4, aligned);
                                 directBuf.position(0);
-                                directBuf.get(payloadBuf, 0, aligned);
-                                writeLeInt(frameHdr8, 0, MAGIC_DATA);
-                                writeLeInt(frameHdr8, 4, aligned);
-                                rawOut.write(frameHdr8);
-                                rawOut.write(payloadBuf, 0, aligned);
-                                rawOut.flush();
+                                directBuf.get(packetBuf, 8, aligned);
+                                rawOut.write(packetBuf, 0, 8 + aligned);
                             }
                         } else if (bytesRead < 0) {
                             if (sRunning.get()) {
