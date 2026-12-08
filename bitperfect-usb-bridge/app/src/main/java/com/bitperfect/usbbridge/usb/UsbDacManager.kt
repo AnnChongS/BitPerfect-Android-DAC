@@ -542,7 +542,7 @@ class UsbDacManager(context: Context) {
                 }
         }
 
-        // Auto-apply background keep-alive & switch to Shizuku Auto mode once Shizuku UserService becomes ready
+        // Auto-apply background keep-alive & start/arm Shizuku Auto sniffer once UserService becomes ready
         scope.launch {
             shizukuController.state.collect { st ->
                 if (st is ShizukuConnectionState.Ready) {
@@ -551,6 +551,35 @@ class UsbDacManager(context: Context) {
                         appendLog(1, "SHIZUKU", "Shizuku ADB 已就绪 (uid=${st.uid})，已自动启用「Shizuku 自动切频」模式")
                     }
                     applyKeepAliveForCurrentTargets()
+
+                    // If bridge is already active in SHIZUKU_AUTO (e.g. user enabled Shizuku mid-stream
+                    // and just approved the permission dialog), immediately probe r_submix & start sniffer!
+                    if (_bridgeState.value.active &&
+                        _operatingMode.value == BridgeOperatingMode.SHIZUKU_AUTO &&
+                        !specSniffer.status.value.running
+                    ) {
+                        reconfigureMutex.withLock {
+                            if (!_bridgeState.value.active ||
+                                _operatingMode.value != BridgeOperatingMode.SHIZUKU_AUTO ||
+                                !shizukuController.state.value.isReady ||
+                                specSniffer.status.value.running
+                            ) {
+                                return@withLock
+                            }
+                            if (_remoteSubmixProfile.value == null) {
+                                _remoteSubmixProfile.value = specSniffer.probeRemoteSubmixProfile()
+                            }
+                            val targetUid = resolveEffectiveTargetUid()
+                            _bridgeState.update { it.copy(operatingMode = BridgeOperatingMode.SHIZUKU_AUTO) }
+                            appendLog(1, "SHIZUKU", "Shizuku 授权就绪，正在为运行中的直通流自动启动采样率嗅探...")
+                            specSniffer.start(
+                                targetUid = targetUid,
+                                isQualcommPal = socProfile.useQualcommPalPreWarm
+                            ) { spec ->
+                                onSniffedSpecChanged(spec)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1084,16 +1113,20 @@ class UsbDacManager(context: Context) {
                 reconfigureMutex.withLock {
                     if (!_bridgeState.value.active) return@withLock
                     val targetUid = resolveEffectiveTargetUid()
-                    if (mode == BridgeOperatingMode.SHIZUKU_AUTO && shizukuController.state.value.isReady) {
-                        if (_remoteSubmixProfile.value == null) {
-                            _remoteSubmixProfile.value = specSniffer.probeRemoteSubmixProfile()
-                        }
+                    if (mode == BridgeOperatingMode.SHIZUKU_AUTO) {
                         _bridgeState.update { it.copy(operatingMode = mode) }
-                        specSniffer.start(
-                            targetUid = targetUid,
-                            isQualcommPal = socProfile.useQualcommPalPreWarm
-                        ) { spec ->
-                            onSniffedSpecChanged(spec)
+                        if (shizukuController.state.value.isReady) {
+                            if (_remoteSubmixProfile.value == null) {
+                                _remoteSubmixProfile.value = specSniffer.probeRemoteSubmixProfile()
+                            }
+                            specSniffer.start(
+                                targetUid = targetUid,
+                                isQualcommPal = socProfile.useQualcommPalPreWarm
+                            ) { spec ->
+                                onSniffedSpecChanged(spec)
+                            }
+                        } else {
+                            appendLog(1, "SHIZUKU", "等待 Shizuku 授权完成后将自动启动采样率嗅探...")
                         }
                     } else {
                         specSniffer.stop()
