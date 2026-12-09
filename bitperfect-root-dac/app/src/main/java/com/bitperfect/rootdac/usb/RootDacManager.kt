@@ -40,11 +40,14 @@ import com.bitperfect.rootdac.platform.UsbTopologyInfo
 import com.bitperfect.rootdac.root.AppleMusicSpecSniffer
 import com.bitperfect.rootdac.root.DetectedAudioSpec
 import com.bitperfect.rootdac.root.RemoteSubmixProfile
+import com.bitperfect.rootdac.root.RootVolumeKeyController
+import com.bitperfect.rootdac.root.RootVolumeKeyStatus
 import com.bitperfect.rootdac.root.SnifferStatus
 import com.bitperfect.rootdac.root.XringAdspBypassHelper
 import com.bitperfect.rootdac.root.XringBypassState
 import com.bitperfect.rootdac.root.XringBypassStatus
 import com.bitperfect.rootdac.service.RootDacService
+import com.bitperfect.rootdac.ui.VolumeHudOverlay
 import com.bitperfect.rootdac.util.IssueLogSanitizer
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -161,6 +164,14 @@ sealed class DacConnectionState {
     data class Error(val message: String) : DacConnectionState()
 }
 
+data class VolumeHudState(
+    val volumeDb: Double,
+    val minDb: Double,
+    val maxDb: Double,
+    val direction: Int,
+    val eventId: Long
+)
+
 private data class ActiveUsbSession(
     val device: UsbDevice,
     val connection: UsbDeviceConnection,
@@ -177,12 +188,15 @@ class RootDacManager(context: Context) {
         private const val KEY_SELECTED_APP_PKG = "selected_app_pkg"
         private const val KEY_AUTO_START_ON_USB_ATTACH = "auto_start_bridge_on_usb_attach"
         private const val AUTO_START_DEBOUNCE_MS = 2500L
+        private const val KEY_VOLUME_KEY_ENABLED = "volume_key_takeover_enabled"
+        private const val KEY_VOLUME_KEY_STEP_DB = "volume_key_step_db"
         private const val ACTION_USB_PERMISSION = "com.bitperfect.rootdac.ACTION_USB_PERMISSION"
         private const val USB_AUDIO_SUBCLASS_CONTROL = 1
         private const val USB_AUDIO_SUBCLASS_STREAMING = 2
         private const val MAX_LOG_LINES = 650
         private const val VOLUME_DEBOUNCE_MS = 35L
         private const val LOW_LATENCY_THRESHOLD_MS = 85
+        private const val IN_APP_HUD_AUTO_HIDE_MS = 1500L
     }
 
     private val appContext = context.applicationContext
@@ -227,6 +241,28 @@ class RootDacManager(context: Context) {
         replay = 0,
         extraBufferCapacity = 1,
         onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
+
+    private val keyVolumeFlow = MutableSharedFlow<Double>(
+        replay = 0,
+        extraBufferCapacity = 1,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
+
+    private val volumeWriteMutex = Mutex()
+    private val volumeHudOverlay = VolumeHudOverlay(appContext)
+    @Volatile
+    private var isActivityInForeground: Boolean = false
+    @Volatile
+    private var hudHideJob: Job? = null
+    @Volatile
+    private var hudEventSeq: Long = 0L
+
+    private val volumeKeyController = RootVolumeKeyController(
+        appContext = appContext,
+        scope = scope,
+        onStepVolume = { direction -> stepHardwareVolumeByKeys(direction) },
+        onLog = { level, msg -> appendLog(level, "VOLKEY", msg) }
     )
 
     private val specSniffer = AppleMusicSpecSniffer(appContext) { level, msg ->
@@ -294,6 +330,21 @@ class RootDacManager(context: Context) {
 
     private val _volumeDb = MutableStateFlow(0.0)
     val volumeDb: StateFlow<Double> = _volumeDb.asStateFlow()
+
+    private val _volumeKeyEnabled = MutableStateFlow(
+        prefs.getBoolean(KEY_VOLUME_KEY_ENABLED, true)
+    )
+    val volumeKeyEnabled: StateFlow<Boolean> = _volumeKeyEnabled.asStateFlow()
+
+    private val _volumeKeyStepDb = MutableStateFlow(
+        prefs.getFloat(KEY_VOLUME_KEY_STEP_DB, 1.0f).toDouble().coerceIn(0.5, 3.0)
+    )
+    val volumeKeyStepDb: StateFlow<Double> = _volumeKeyStepDb.asStateFlow()
+
+    val volumeKeyStatus: StateFlow<RootVolumeKeyStatus> = volumeKeyController.status
+
+    private val _inAppVolumeHud = MutableStateFlow<VolumeHudState?>(null)
+    val inAppVolumeHud: StateFlow<VolumeHudState?> = _inAppVolumeHud.asStateFlow()
 
     @Volatile
     private var lspBufferDurationMs: Int = 300
@@ -401,6 +452,12 @@ class RootDacManager(context: Context) {
                     applyHardwareVolumeDb(db)
                 }
         }
+        scope.launch {
+            keyVolumeFlow.collectLatest { db ->
+                applyHardwareVolumeDb(db)
+            }
+        }
+        syncVolumeKeyController()
     }
 
     fun start() {
@@ -1448,14 +1505,110 @@ class RootDacManager(context: Context) {
         }
     }
 
-    private fun applyHardwareVolumeDb(db: Double) {
-        if (activeSession == null) return
-        if (db == lastAppliedVolumeDb) return
-        val res = NativeUsbAudioBridge.setHardwareVolumeDb(db)
-        if (res.isSuccess) {
-            lastAppliedVolumeDb = db
+    fun setActivityInForeground(inForeground: Boolean) {
+        isActivityInForeground = inForeground
+        if (inForeground) {
+            volumeHudOverlay.dismiss()
+        }
+    }
+
+    fun setVolumeKeyEnabled(enabled: Boolean) {
+        if (_volumeKeyEnabled.value == enabled) return
+        _volumeKeyEnabled.value = enabled
+        prefs.edit().putBoolean(KEY_VOLUME_KEY_ENABLED, enabled).apply()
+        appendLog(1, "VOLKEY", if (enabled) "物理音量键接管 DAC 硬件音量已开启 (步进 ${"%.1f".format(_volumeKeyStepDb.value)} dB)" else "物理音量键接管已关闭")
+        syncVolumeKeyController()
+    }
+
+    fun setVolumeKeyStepDb(stepDb: Double) {
+        val clamped = (Math.round(stepDb * 2.0) / 2.0).coerceIn(0.5, 3.0)
+        if (_volumeKeyStepDb.value == clamped) return
+        _volumeKeyStepDb.value = clamped
+        prefs.edit().putFloat(KEY_VOLUME_KEY_STEP_DB, clamped.toFloat()).apply()
+        appendLog(1, "VOLKEY", "物理音量键单次步进已设为 ${"%.1f".format(clamped)} dB")
+    }
+
+    fun handleForegroundVolumeKeyEvent(keyCode: Int, action: Int, repeatCount: Int): Boolean {
+        if (keyCode != KeyEvent.KEYCODE_VOLUME_UP && keyCode != KeyEvent.KEYCODE_VOLUME_DOWN) return false
+        if (!_volumeKeyEnabled.value) return false
+        // When Root evdev daemon is actively grabbing, let it drive stepping exclusively to avoid double-stepping
+        if (volumeKeyController.isEvdevActivelyGrabbing) return false
+        if (activeSession?.profile?.hasHardwareVolume != true) return false
+        if (volumeKeyController.isInCallOrRingtone()) return false
+
+        val dir = if (keyCode == KeyEvent.KEYCODE_VOLUME_UP) +1 else -1
+        return when (action) {
+            KeyEvent.ACTION_DOWN -> {
+                if (repeatCount == 0) {
+                    volumeKeyController.startForegroundHold(dir)
+                }
+                true
+            }
+            KeyEvent.ACTION_UP -> {
+                volumeKeyController.stopForegroundHold(dir)
+                true
+            }
+            else -> true
+        }
+    }
+
+    private fun stepHardwareVolumeByKeys(direction: Int) {
+        val session = activeSession ?: return
+        if (!session.profile.hasHardwareVolume) return
+        val sliderMinDb = (session.profile.volumeMinDb ?: -60.0).coerceAtLeast(-80.0)
+        val effectiveMinDb = minOf(sliderMinDb, _volumeDb.value)
+        val maxDb = session.profile.volumeMaxDb ?: 0.0
+        val step = _volumeKeyStepDb.value
+        val nextDb = (Math.round((_volumeDb.value + direction * step) * 2.0) / 2.0)
+            .coerceIn(effectiveMinDb, maxDb)
+
+        _volumeDb.value = nextDb
+        keyVolumeFlow.tryEmit(nextDb)
+
+        if (isActivityInForeground) {
+            val seq = ++hudEventSeq
+            _inAppVolumeHud.value = VolumeHudState(
+                volumeDb = nextDb,
+                minDb = sliderMinDb,
+                maxDb = maxDb,
+                direction = direction,
+                eventId = seq
+            )
+            hudHideJob?.cancel()
+            hudHideJob = scope.launch {
+                delay(IN_APP_HUD_AUTO_HIDE_MS)
+                if (_inAppVolumeHud.value?.eventId == seq) {
+                    _inAppVolumeHud.value = null
+                }
+            }
         } else {
-            appendLog(2, "KT", "硬件音量写入失败: ${res.exceptionOrNull()?.message}")
+            volumeHudOverlay.show(
+                volumeDb = nextDb,
+                minDb = sliderMinDb,
+                maxDb = maxDb,
+                direction = direction
+            )
+        }
+    }
+
+    private fun syncVolumeKeyController() {
+        val hasHwVol = activeSession?.profile?.hasHardwareVolume == true
+        volumeKeyController.updateDesiredState(
+            enabled = _volumeKeyEnabled.value,
+            dacHasHwVolume = hasHwVol
+        )
+    }
+
+    private suspend fun applyHardwareVolumeDb(db: Double) {
+        volumeWriteMutex.withLock {
+            if (activeSession == null) return
+            if (db == lastAppliedVolumeDb) return
+            val res = NativeUsbAudioBridge.setHardwareVolumeDb(db)
+            if (res.isSuccess) {
+                lastAppliedVolumeDb = db
+            } else {
+                appendLog(2, "KT", "硬件音量写入失败: ${res.exceptionOrNull()?.message}")
+            }
         }
     }
 
@@ -1604,6 +1757,7 @@ class RootDacManager(context: Context) {
                         profile = result.profile,
                         fullReport = result.report
                     )
+                    syncVolumeKeyController()
                     startTelemetryPolling()
                     refreshDevices()
                     if (autoStartBridgeAfterConnect) {
@@ -1670,8 +1824,15 @@ class RootDacManager(context: Context) {
         telemetryJob?.cancel()
         telemetryJob = null
 
-        val session = activeSession ?: return
+        val session = activeSession ?: run {
+            syncVolumeKeyController()
+            volumeHudOverlay.dismiss()
+            return
+        }
         activeSession = null
+        syncVolumeKeyController()
+        volumeHudOverlay.dismiss()
+        _inAppVolumeHud.value = null
         appendLog(1, "KT", "正在安全释放 USB DAC ($reason): 30ms 总线静默 -> Alt#0 -> 0.00 dB -> 渐进归还系统驱动...")
 
         if (restoreXringStockAdsp && socProfile.vendor == SocVendor.XRING) {

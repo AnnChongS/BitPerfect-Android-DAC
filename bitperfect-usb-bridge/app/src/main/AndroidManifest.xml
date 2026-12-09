@@ -75,6 +75,20 @@
             android:stopWithTask="false"
             android:foregroundServiceType="connectedDevice|mediaPlayback|mediaProjection" />
 
+        <!-- Optional minimal AccessibilityService for global Screen-ON hardware volume key takeover -->
+        <service
+            android:name=".service.VolumeKeyAccessibilityService"
+            android:label="@string/accessibility_volkey_label"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/volume_key_accessibility_config" />
+        </service>
+
         <!-- Required by Shizuku API v13 so Shizuku Manager delivers Binder to this app -->
         <provider
             android:name="rikka.shizuku.ShizukuProvider"

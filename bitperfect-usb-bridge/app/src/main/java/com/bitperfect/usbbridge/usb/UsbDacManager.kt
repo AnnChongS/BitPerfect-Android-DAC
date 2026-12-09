@@ -37,6 +37,7 @@ import com.bitperfect.usbbridge.platform.UsbTopologyDetector
 import com.bitperfect.usbbridge.platform.UsbTopologyInfo
 import com.bitperfect.usbbridge.service.MediaProjectionBridgeHolder
 import com.bitperfect.usbbridge.service.UsbBridgeService
+import com.bitperfect.usbbridge.service.VolumeKeyAccessibilityService
 import com.bitperfect.usbbridge.shizuku.DetectedAudioSpec
 import com.bitperfect.usbbridge.shizuku.RemoteSubmixProfile
 import com.bitperfect.usbbridge.shizuku.ShizukuConnectionState
@@ -214,6 +215,14 @@ sealed class DacConnectionState {
         get() = this is ArmedStandby || this is Connected
 }
 
+data class VolumeHudState(
+    val volumeDb: Double,
+    val minDb: Double,
+    val maxDb: Double,
+    val direction: Int,
+    val eventId: Long
+)
+
 private data class ActiveUsbSession(
     val device: UsbDevice,
     val connection: UsbDeviceConnection,
@@ -228,6 +237,8 @@ class UsbDacManager(context: Context) {
         private const val PREFS_NAME = "bitperfect_universal_prefs"
         private const val KEY_CAPTURE_SCOPE = "capture_scope_mode"
         private const val KEY_SELECTED_APP_PKG = "selected_app_pkg"
+        private const val KEY_VOLUME_KEY_ENABLED = "volume_key_takeover_enabled"
+        private const val KEY_VOLUME_KEY_STEP_DB = "volume_key_step_db"
 
         private const val ACTION_USB_PERMISSION = "com.bitperfect.usbbridge.ACTION_USB_PERMISSION"
         private const val ACTION_VOLUME_CHANGED = "android.media.VOLUME_CHANGED_ACTION"
@@ -236,6 +247,9 @@ class UsbDacManager(context: Context) {
         private const val MAX_LOG_LINES = 650
         private const val VOLUME_DEBOUNCE_MS = 35L
         private const val LOW_LATENCY_THRESHOLD_MS = 85
+        private const val KEY_REPEAT_INITIAL_DELAY_MS = 380L
+        private const val KEY_REPEAT_INTERVAL_MS = 95L
+        private const val IN_APP_HUD_AUTO_HIDE_MS = 1500L
 
         val MANUAL_BASE_RATE_OPTIONS = listOf(44100, 48000)
 
@@ -415,6 +429,38 @@ class UsbDacManager(context: Context) {
     private val _volumeDb = MutableStateFlow(0.0)
     val volumeDb: StateFlow<Double> = _volumeDb.asStateFlow()
 
+    private val _volumeKeyEnabled = MutableStateFlow(
+        prefs.getBoolean(KEY_VOLUME_KEY_ENABLED, true)
+    )
+    val volumeKeyEnabled: StateFlow<Boolean> = _volumeKeyEnabled.asStateFlow()
+
+    private val _volumeKeyStepDb = MutableStateFlow(
+        prefs.getFloat(KEY_VOLUME_KEY_STEP_DB, 1.0f).toDouble().coerceIn(0.5, 3.0)
+    )
+    val volumeKeyStepDb: StateFlow<Double> = _volumeKeyStepDb.asStateFlow()
+
+    val accessibilityVolumeActive: StateFlow<Boolean> = VolumeKeyAccessibilityService.serviceConnected
+
+    private val _inAppVolumeHud = MutableStateFlow<VolumeHudState?>(null)
+    val inAppVolumeHud: StateFlow<VolumeHudState?> = _inAppVolumeHud.asStateFlow()
+
+    private val keyVolumeFlow = MutableSharedFlow<Double>(
+        replay = 0,
+        extraBufferCapacity = 1,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
+    private val volumeWriteMutex = Mutex()
+    @Volatile
+    private var isActivityInForeground: Boolean = false
+    @Volatile
+    private var keyRepeatJob: Job? = null
+    @Volatile
+    private var keyRepeatDirection: Int = 0
+    @Volatile
+    private var hudHideJob: Job? = null
+    @Volatile
+    private var hudEventSeq: Long = 0L
+
     private val _bufferDurationMs = MutableStateFlow(250)
     val bufferDurationMs: StateFlow<Int> = _bufferDurationMs.asStateFlow()
 
@@ -540,6 +586,11 @@ class UsbDacManager(context: Context) {
                 .collectLatest { db ->
                     applyHardwareVolumeDb(db)
                 }
+        }
+        scope.launch {
+            keyVolumeFlow.collectLatest { db ->
+                applyHardwareVolumeDb(db)
+            }
         }
 
         // Auto-apply background keep-alive & start/arm Shizuku Auto sniffer once UserService becomes ready
@@ -2155,6 +2206,9 @@ class UsbDacManager(context: Context) {
 
         specSniffer.stop()
         capturePipeline.stopCapture()
+        stopVolumeKeyRepeat(0)
+        VolumeKeyAccessibilityService.dismissOverlayHud()
+        _inAppVolumeHud.value = null
         val mp = activeMediaProjection
         activeMediaProjection = null
         if (mp != null) {
@@ -2297,16 +2351,171 @@ class UsbDacManager(context: Context) {
         }
     }
 
-    private fun applyHardwareVolumeDb(db: Double, force: Boolean = false) {
+    fun setActivityInForeground(inForeground: Boolean) {
+        isActivityInForeground = inForeground
+        if (inForeground) {
+            VolumeKeyAccessibilityService.dismissOverlayHud()
+        }
+    }
+
+    fun onAccessibilityVolumeServiceChanged(connected: Boolean) {
+        appendLog(
+            1,
+            "VOLKEY",
+            if (connected) {
+                "✓ 无障碍物理音量键服务已连接（全局亮屏下直接接管 DAC 硬件音量，手机媒体音量死锁 100% 不动）"
+            } else {
+                "无障碍物理音量键服务已断开（仅保留本应用前台音量键接管）"
+            }
+        )
+    }
+
+    fun setVolumeKeyEnabled(enabled: Boolean) {
+        if (_volumeKeyEnabled.value == enabled) return
+        _volumeKeyEnabled.value = enabled
+        prefs.edit().putBoolean(KEY_VOLUME_KEY_ENABLED, enabled).apply()
+        if (!enabled) {
+            stopVolumeKeyRepeat(0)
+            VolumeKeyAccessibilityService.dismissOverlayHud()
+            _inAppVolumeHud.value = null
+        }
+        appendLog(
+            1,
+            "VOLKEY",
+            if (enabled) "物理音量键接管 DAC 硬件音量已开启 (步进 ${"%.1f".format(_volumeKeyStepDb.value)} dB)"
+            else "物理音量键接管已关闭"
+        )
+    }
+
+    fun setVolumeKeyStepDb(stepDb: Double) {
+        val clamped = (Math.round(stepDb * 2.0) / 2.0).coerceIn(0.5, 3.0)
+        if (_volumeKeyStepDb.value == clamped) return
+        _volumeKeyStepDb.value = clamped
+        prefs.edit().putFloat(KEY_VOLUME_KEY_STEP_DB, clamped.toFloat()).apply()
+        appendLog(1, "VOLKEY", "物理音量键单次步进已设为 ${"%.1f".format(clamped)} dB")
+    }
+
+    fun isInCallOrRingtone(): Boolean {
+        val mode = runCatching { audioManager.mode }.getOrDefault(AudioManager.MODE_NORMAL)
+        return mode == AudioManager.MODE_IN_CALL ||
+            mode == AudioManager.MODE_IN_COMMUNICATION ||
+            mode == AudioManager.MODE_RINGTONE ||
+            mode == AudioManager.MODE_CALL_SCREENING
+    }
+
+    fun shouldInterceptVolumeKeys(): Boolean {
+        if (!_volumeKeyEnabled.value) return false
+        if (activeSession?.profile?.hasHardwareVolume != true) return false
+        if (isInCallOrRingtone()) return false
+        return true
+    }
+
+    fun onVolumeKeyPressed(direction: Int) {
+        stepHardwareVolumeByKeys(direction)
+        startVolumeKeyRepeat(direction)
+    }
+
+    fun onVolumeKeyReleased(direction: Int) {
+        stopVolumeKeyRepeat(direction)
+    }
+
+    fun handleForegroundVolumeKeyEvent(keyCode: Int, action: Int, repeatCount: Int): Boolean {
+        if (keyCode != KeyEvent.KEYCODE_VOLUME_UP && keyCode != KeyEvent.KEYCODE_VOLUME_DOWN) return false
+        // When AccessibilityService is active, it already intercepted the key before Activity
+        if (VolumeKeyAccessibilityService.serviceConnected.value) return false
+        if (!shouldInterceptVolumeKeys()) return false
+
+        val dir = if (keyCode == KeyEvent.KEYCODE_VOLUME_UP) +1 else -1
+        return when (action) {
+            KeyEvent.ACTION_DOWN -> {
+                if (repeatCount == 0) {
+                    onVolumeKeyPressed(dir)
+                }
+                true
+            }
+            KeyEvent.ACTION_UP -> {
+                onVolumeKeyReleased(dir)
+                true
+            }
+            else -> true
+        }
+    }
+
+    private fun startVolumeKeyRepeat(direction: Int) {
+        keyRepeatJob?.cancel()
+        keyRepeatDirection = direction
+        keyRepeatJob = scope.launch(Dispatchers.Default) {
+            delay(KEY_REPEAT_INITIAL_DELAY_MS)
+            while (isActive && keyRepeatDirection == direction) {
+                if (shouldInterceptVolumeKeys()) {
+                    stepHardwareVolumeByKeys(direction)
+                } else {
+                    break
+                }
+                delay(KEY_REPEAT_INTERVAL_MS)
+            }
+        }
+    }
+
+    private fun stopVolumeKeyRepeat(direction: Int) {
+        if (direction == 0 || keyRepeatDirection == direction) {
+            keyRepeatDirection = 0
+            keyRepeatJob?.cancel()
+            keyRepeatJob = null
+        }
+    }
+
+    private fun stepHardwareVolumeByKeys(direction: Int) {
         val session = activeSession ?: return
         if (!session.profile.hasHardwareVolume) return
-        val quantized = Math.round(db * 2.0) / 2.0
-        if (!force && !lastAppliedVolumeDb.isNaN() && kotlin.math.abs(quantized - lastAppliedVolumeDb) < 0.01) {
-            return
+        val sliderMinDb = (session.profile.volumeMinDb ?: -60.0).coerceAtLeast(-80.0)
+        val effectiveMinDb = minOf(sliderMinDb, _volumeDb.value)
+        val maxDb = session.profile.volumeMaxDb ?: 0.0
+        val step = _volumeKeyStepDb.value
+        val nextDb = (Math.round((_volumeDb.value + direction * step) * 2.0) / 2.0)
+            .coerceIn(effectiveMinDb, maxDb)
+
+        _volumeDb.value = nextDb
+        keyVolumeFlow.tryEmit(nextDb)
+
+        if (isActivityInForeground) {
+            val seq = ++hudEventSeq
+            _inAppVolumeHud.value = VolumeHudState(
+                volumeDb = nextDb,
+                minDb = sliderMinDb,
+                maxDb = maxDb,
+                direction = direction,
+                eventId = seq
+            )
+            hudHideJob?.cancel()
+            hudHideJob = scope.launch {
+                delay(IN_APP_HUD_AUTO_HIDE_MS)
+                if (_inAppVolumeHud.value?.eventId == seq) {
+                    _inAppVolumeHud.value = null
+                }
+            }
+        } else {
+            VolumeKeyAccessibilityService.showOverlayHud(
+                volumeDb = nextDb,
+                minDb = sliderMinDb,
+                maxDb = maxDb,
+                direction = direction
+            )
         }
-        NativeUsbAudioBridge.setHardwareVolumeDb(quantized)
-            .onSuccess { lastAppliedVolumeDb = quantized }
-            .onFailure { err -> appendLog(2, "KT", "硬件音量调节失败: ${err.message}") }
+    }
+
+    private suspend fun applyHardwareVolumeDb(db: Double, force: Boolean = false) {
+        volumeWriteMutex.withLock {
+            val session = activeSession ?: return
+            if (!session.profile.hasHardwareVolume) return
+            val quantized = Math.round(db * 2.0) / 2.0
+            if (!force && !lastAppliedVolumeDb.isNaN() && kotlin.math.abs(quantized - lastAppliedVolumeDb) < 0.01) {
+                return
+            }
+            NativeUsbAudioBridge.setHardwareVolumeDb(quantized)
+                .onSuccess { lastAppliedVolumeDb = quantized }
+                .onFailure { err -> appendLog(2, "KT", "硬件音量调节失败: ${err.message}") }
+        }
     }
 
     private fun clampVolumeDb(db: Double): Double {

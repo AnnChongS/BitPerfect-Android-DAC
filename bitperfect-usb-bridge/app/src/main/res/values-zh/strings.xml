@@ -1,7 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">BitPerfect USB Bridge</string>
-    <string name="notif_channel_name">USB 解码耳放直通服务</string>
-    <string name="notif_channel_desc">保持外接 USB 解码耳放的底层独占音频传输</string>
-    <string name="notif_action_release">释放 DAC</string>
+    <string name="accessibility_volkey_label">BitPerfect DAC 物理音量键接管</string>
+    <string name="accessibility_volkey_desc">仅在 USB DAC 独占接管期间拦截物理音量加减键，直接步进调节 DAC 硬件音量并保持系统媒体音量锁定 100% (0 dB 无损位深)。不读取任何屏幕内容。</string>
 </resources>

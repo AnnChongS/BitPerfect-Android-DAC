@@ -8,3 +8,6 @@
 # Keep Shizuku SDK / Provider classes
 -keep class rikka.shizuku.** { *; }
 -keep class moe.shizuku.** { *; }
+
+# Keep AccessibilityService for physical volume key takeover
+-keep class com.bitperfect.usbbridge.service.VolumeKeyAccessibilityService { *; }

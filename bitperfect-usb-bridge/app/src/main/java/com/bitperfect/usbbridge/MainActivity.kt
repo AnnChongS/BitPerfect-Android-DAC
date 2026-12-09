@@ -12,6 +12,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
+import android.view.KeyEvent
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -125,6 +126,10 @@ class MainActivity : ComponentActivity() {
                 val snifferStatus by usbDacManager.snifferStatus.collectAsState()
                 val selectedPreset by usbDacManager.selectedPreset.collectAsState()
                 val volumeDb by usbDacManager.volumeDb.collectAsState()
+                val volumeKeyEnabled by usbDacManager.volumeKeyEnabled.collectAsState()
+                val volumeKeyStepDb by usbDacManager.volumeKeyStepDb.collectAsState()
+                val accessibilityVolumeActive by usbDacManager.accessibilityVolumeActive.collectAsState()
+                val inAppVolumeHud by usbDacManager.inAppVolumeHud.collectAsState()
                 val bufferDurationMs by usbDacManager.bufferDurationMs.collectAsState()
                 val preferredBridgeBitDepth by usbDacManager.preferredBridgeBitDepth.collectAsState()
                 val logs by usbDacManager.logs.collectAsState()
@@ -159,6 +164,10 @@ class MainActivity : ComponentActivity() {
                     snifferStatus = snifferStatus,
                     selectedPreset = selectedPreset,
                     volumeDb = volumeDb,
+                    volumeKeyEnabled = volumeKeyEnabled,
+                    volumeKeyStepDb = volumeKeyStepDb,
+                    accessibilityVolumeActive = accessibilityVolumeActive,
+                    inAppVolumeHud = inAppVolumeHud,
                     bufferDurationMs = bufferDurationMs,
                     preferredBridgeBitDepth = preferredBridgeBitDepth,
                     logs = logs,
@@ -199,6 +208,9 @@ class MainActivity : ComponentActivity() {
                     onSelectSinePreset = { preset -> usbDacManager.switchSinePreset(preset) },
                     onVolumeChangeDb = { db -> usbDacManager.setHardwareVolumeDb(db) },
                     onVolumeChangeFinished = { usbDacManager.commitHardwareVolumeDb() },
+                    onToggleVolumeKeyTakeover = { enabled -> usbDacManager.setVolumeKeyEnabled(enabled) },
+                    onSelectVolumeKeyStepDb = { step -> usbDacManager.setVolumeKeyStepDb(step) },
+                    onOpenAccessibilitySettings = { openAccessibilitySettings() },
                     onBufferMsChange = { ms -> usbDacManager.setBufferDurationMs(ms) },
                     onClearLogs = { usbDacManager.clearLogs() },
                     onCopySanitizedLogs = {
@@ -223,9 +235,28 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        usbDacManager.setActivityInForeground(true)
         refreshBatteryOptStatus()
         usbDacManager.refreshShizukuStatus()
         usbDacManager.refreshSystemMusicVolume()
+    }
+
+    override fun onPause() {
+        usbDacManager.setActivityInForeground(false)
+        super.onPause()
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (usbDacManager.handleForegroundVolumeKeyEvent(event.keyCode, event.action, event.repeatCount)) {
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    private fun openAccessibilitySettings() {
+        runCatching {
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        }
     }
 
     private fun refreshBatteryOptStatus() {

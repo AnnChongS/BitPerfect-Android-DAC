@@ -21,6 +21,9 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
+    <!-- Optional floating Glacier Cyan DAC volume HUD pill when adjusting via Root evdev in background -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+
     <!-- Full-device music/audio/rhythm-game App Picker & UID resolution on Android 14-17 -->
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
 

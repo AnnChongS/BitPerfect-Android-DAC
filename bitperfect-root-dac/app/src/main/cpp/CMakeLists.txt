@@ -102,3 +102,29 @@ target_link_libraries(bitperfect_usb_audio
         usb-1.0
         ${ANDROID_LOG_LIB}
 )
+
+# ------------------------------------------------------------------------------
+# 3. Pure-C Root evdev + uinput Volume Key Interceptor (zero libc++_shared dep)
+#    Loaded directly from base.apk!/lib/arm64-v8a/libbitperfect_volkey.so inside
+#    uid=0 app_process64 (RootVolumeKeyDaemon), 16KB ELF page-size aligned.
+# ------------------------------------------------------------------------------
+add_library(bitperfect_volkey SHARED
+    src/root_volkey_evdev.c
+)
+
+target_compile_options(bitperfect_volkey PRIVATE
+    $<$<CONFIG:Debug>:-O2>
+    $<$<CONFIG:Release>:-O3>
+    -Wall
+    -Wextra
+    -Werror=return-type
+)
+
+target_link_options(bitperfect_volkey PRIVATE
+    "-Wl,-z,max-page-size=16384"
+)
+
+target_link_libraries(bitperfect_volkey
+    PRIVATE
+        ${ANDROID_LOG_LIB}
+)

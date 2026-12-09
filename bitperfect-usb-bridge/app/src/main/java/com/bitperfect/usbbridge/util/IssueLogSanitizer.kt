@@ -96,6 +96,12 @@ object IssueLogSanitizer {
         "unknown"
     )
 
+    // Local user-storage file paths (prevents ROM logcat lines from leaking local song/folder names;
+    // preserves kernel/system diagnostic paths such as /sys/... and /dev/bus/usb/...)
+    private val LOCAL_PATH_REGEX = Regex(
+        """(?i)(?:file://)?(?:/storage/emulated/\d+/|/storage/[0-9A-F]{4}-[0-9A-F]{4}/|/sdcard/|/mnt/media_rw/|/data/media/\d+/)[^\s"'\)\],;<>]+"""
+    )
+
     private val PACKAGE_REGEX = Regex(
         """(?<![A-Za-z0-9_./-])(?:com|net|org|io|jp|cn|co|me|tv|app|de|fr|uk|kr|tw|ru|dev|xyz|gg|pro|music|audio)\.[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+(?![A-Za-z0-9_])"""
     )
@@ -171,6 +177,7 @@ object IssueLogSanitizer {
         fun sanitizeLine(raw: String): String {
             var s = raw
 
+            s = LOCAL_PATH_REGEX.replace(s, "[LOCAL_PATH_REDACTED]")
             s = PACKAGE_REGEX.replace(s) { m -> maskPackage(m.value) }
 
             for (pat in LABEL_PATTERNS) {

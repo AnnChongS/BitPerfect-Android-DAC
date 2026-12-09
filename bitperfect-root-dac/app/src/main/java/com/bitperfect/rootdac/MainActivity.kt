@@ -12,6 +12,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
+import android.view.KeyEvent
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -54,6 +55,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var rootDacManager: RootDacManager
     private var isRootGranted by mutableStateOf<Boolean?>(null)
     private var isBatteryOptIgnored by mutableStateOf(true)
+    private var canDrawOverlayHud by mutableStateOf(false)
 
     private fun currentStrings() =
         if (AppLanguageManager.isChinese(this)) ZhRootDacStrings else EnRootDacStrings
@@ -86,6 +88,7 @@ class MainActivity : ComponentActivity() {
         }
 
         refreshBatteryOptStatus()
+        canDrawOverlayHud = Settings.canDrawOverlays(this)
 
         setContent {
             MaterialTheme(colorScheme = UnifiedHiFiDarkColors) {
@@ -110,6 +113,10 @@ class MainActivity : ComponentActivity() {
                 val snifferStatus by rootDacManager.snifferStatus.collectAsState()
                 val selectedPreset by rootDacManager.selectedPreset.collectAsState()
                 val volumeDb by rootDacManager.volumeDb.collectAsState()
+                val volumeKeyEnabled by rootDacManager.volumeKeyEnabled.collectAsState()
+                val volumeKeyStepDb by rootDacManager.volumeKeyStepDb.collectAsState()
+                val volumeKeyStatus by rootDacManager.volumeKeyStatus.collectAsState()
+                val inAppVolumeHud by rootDacManager.inAppVolumeHud.collectAsState()
                 val bufferDurationMs by rootDacManager.bufferDurationMs.collectAsState()
                 val preferredBridgeBitDepth by rootDacManager.preferredBridgeBitDepth.collectAsState()
                 val logs by rootDacManager.logs.collectAsState()
@@ -148,6 +155,11 @@ class MainActivity : ComponentActivity() {
                     snifferStatus = snifferStatus,
                     selectedPreset = selectedPreset,
                     volumeDb = volumeDb,
+                    volumeKeyEnabled = volumeKeyEnabled,
+                    volumeKeyStepDb = volumeKeyStepDb,
+                    volumeKeyStatus = volumeKeyStatus,
+                    canDrawOverlayHud = canDrawOverlayHud,
+                    inAppVolumeHud = inAppVolumeHud,
                     bufferDurationMs = bufferDurationMs,
                     preferredBridgeBitDepth = preferredBridgeBitDepth,
                     logs = logs,
@@ -181,6 +193,9 @@ class MainActivity : ComponentActivity() {
                     onSelectSinePreset = { preset -> rootDacManager.switchSinePreset(preset) },
                     onVolumeChangeDb = { db -> rootDacManager.setHardwareVolumeDb(db) },
                     onVolumeChangeFinished = { rootDacManager.commitHardwareVolumeDb() },
+                    onToggleVolumeKeyTakeover = { enabled -> rootDacManager.setVolumeKeyEnabled(enabled) },
+                    onSelectVolumeKeyStepDb = { step -> rootDacManager.setVolumeKeyStepDb(step) },
+                    onRequestOverlayHudPermission = { openOverlayPermissionSettings() },
                     onBufferMsChange = { ms -> rootDacManager.setBufferDurationMs(ms) },
                     onClearLogs = { rootDacManager.clearLogs() },
                     onCopySanitizedLogs = {
@@ -217,7 +232,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        rootDacManager.setActivityInForeground(true)
         refreshBatteryOptStatus()
+        canDrawOverlayHud = Settings.canDrawOverlays(this)
         if (isRootGranted != true) {
             Shell.getShell { shell ->
                 isRootGranted = shell.isRoot
@@ -225,6 +242,28 @@ class MainActivity : ComponentActivity() {
                     rootDacManager.onRootAccessConfirmed()
                 }
             }
+        }
+    }
+
+    override fun onPause() {
+        rootDacManager.setActivityInForeground(false)
+        super.onPause()
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (rootDacManager.handleForegroundVolumeKeyEvent(event.keyCode, event.action, event.repeatCount)) {
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    private fun openOverlayPermissionSettings() {
+        runCatching {
+            val intent = Intent(
+                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                Uri.parse("package:$packageName")
+            )
+            startActivity(intent)
         }
     }
 

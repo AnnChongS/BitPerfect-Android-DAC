@@ -1,5 +1,8 @@
 package com.bitperfect.usbbridge.ui
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -77,6 +80,7 @@ import com.bitperfect.usbbridge.usb.DiscoveredUsbAudioDevice
 import com.bitperfect.usbbridge.usb.LogEntry
 import com.bitperfect.usbbridge.usb.SineTestPreset
 import com.bitperfect.usbbridge.usb.SystemVolumeState
+import com.bitperfect.usbbridge.usb.VolumeHudState
 import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
@@ -115,6 +119,7 @@ private val SINE_PRESETS = listOf(
 
 // 60ms = Rhythm-game low-latency mode; 150 / 250 / 400ms = Hi-Fi jitter-free modes
 private val BUFFER_PRESETS_MS = listOf(60, 150, 250, 400)
+private val VOLUME_STEP_PRESETS_DB = listOf(0.5, 1.0, 1.5, 2.0, 3.0)
 
 @Composable
 fun UsbBridgeDashboardScreen(
@@ -143,6 +148,10 @@ fun UsbBridgeDashboardScreen(
     snifferStatus: SnifferStatus,
     selectedPreset: SineTestPreset,
     volumeDb: Double,
+    volumeKeyEnabled: Boolean,
+    volumeKeyStepDb: Double,
+    accessibilityVolumeActive: Boolean,
+    inAppVolumeHud: VolumeHudState?,
     bufferDurationMs: Int,
     preferredBridgeBitDepth: Int,
     logs: List<LogEntry>,
@@ -173,6 +182,9 @@ fun UsbBridgeDashboardScreen(
     onSelectSinePreset: (SineTestPreset) -> Unit,
     onVolumeChangeDb: (Double) -> Unit,
     onVolumeChangeFinished: () -> Unit,
+    onToggleVolumeKeyTakeover: (Boolean) -> Unit,
+    onSelectVolumeKeyStepDb: (Double) -> Unit,
+    onOpenAccessibilitySettings: () -> Unit,
     onBufferMsChange: (Int) -> Unit,
     onClearLogs: () -> Unit,
     onCopySanitizedLogs: () -> Unit,
@@ -306,10 +318,16 @@ fun UsbBridgeDashboardScreen(
                     s = strings,
                     connectionState = connectionState,
                     volumeDb = volumeDb,
+                    volumeKeyEnabled = volumeKeyEnabled,
+                    volumeKeyStepDb = volumeKeyStepDb,
+                    accessibilityVolumeActive = accessibilityVolumeActive,
                     preferredBitDepth = preferredBridgeBitDepth,
                     bufferDurationMs = bufferDurationMs,
                     onVolumeChangeDb = onVolumeChangeDb,
                     onVolumeChangeFinished = onVolumeChangeFinished,
+                    onToggleVolumeKeyTakeover = onToggleVolumeKeyTakeover,
+                    onSelectVolumeKeyStepDb = onSelectVolumeKeyStepDb,
+                    onOpenAccessibilitySettings = onOpenAccessibilitySettings,
                     onSelectBitDepth = onSelectBridgeBitDepth,
                     onSelectBufferMs = onBufferMsChange
                 )
@@ -337,6 +355,20 @@ fun UsbBridgeDashboardScreen(
                     onClaimArmedUsbNow = { runWithXringHubDisclaimer(onClaimArmedUsbNow) },
                     onCopyReport = onCopyReport
                 )
+            }
+        }
+
+        // Sleek 1.5s auto-fading Glacier Cyan in-app DAC Volume HUD Pill
+        AnimatedVisibility(
+            visible = inAppVolumeHud != null,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 12.dp)
+        ) {
+            inAppVolumeHud?.let { hud ->
+                InAppVolumeHudPill(hud = hud)
             }
         }
     }
@@ -1958,14 +1990,78 @@ private fun AppPickerRow(
 }
 
 @Composable
+private fun InAppVolumeHudPill(hud: VolumeHudState) {
+    val formattedDb = "%+.1f".format(hud.volumeDb).replace("+0.0", "0.0").replace("-0.0", "0.0")
+    val dirArrow = when {
+        hud.direction > 0 -> "▲"
+        hud.direction < 0 -> "▼"
+        else -> "●"
+    }
+    val span = (hud.maxDb - hud.minDb).coerceAtLeast(1.0)
+    val frac = ((hud.volumeDb - hud.minDb) / span).coerceIn(0.0, 1.0).toFloat()
+
+    Column(
+        modifier = Modifier
+            .clip(RoundedCornerShape(20.dp))
+            .background(Color(0xEC0A111E))
+            .border(1.dp, CyanPrimary.copy(alpha = 0.8f), RoundedCornerShape(20.dp))
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Text(
+                text = dirArrow,
+                color = CyanPrimary,
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
+                style = TightTextStyle
+            )
+            Text(
+                text = "DAC  $formattedDb dB",
+                color = TextPrimary,
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace,
+                style = TightTextStyle
+            )
+        }
+        Spacer(modifier = Modifier.height(7.dp))
+        Box(
+            modifier = Modifier
+                .width(188.dp)
+                .height(5.dp)
+                .clip(RoundedCornerShape(3.dp))
+                .background(CardBorder)
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .fillMaxWidth(frac.coerceAtLeast(if (frac > 0.01f) 0.02f else 0f))
+                    .clip(RoundedCornerShape(3.dp))
+                    .background(CyanPrimary)
+            )
+        }
+    }
+}
+
+@Composable
 private fun GainAndBufferCard(
     s: UsbBridgeStrings,
     connectionState: DacConnectionState,
     volumeDb: Double,
+    volumeKeyEnabled: Boolean,
+    volumeKeyStepDb: Double,
+    accessibilityVolumeActive: Boolean,
     preferredBitDepth: Int,
     bufferDurationMs: Int,
     onVolumeChangeDb: (Double) -> Unit,
     onVolumeChangeFinished: () -> Unit,
+    onToggleVolumeKeyTakeover: (Boolean) -> Unit,
+    onSelectVolumeKeyStepDb: (Double) -> Unit,
+    onOpenAccessibilitySettings: () -> Unit,
     onSelectBitDepth: (Int) -> Unit,
     onSelectBufferMs: (Int) -> Unit
 ) {
@@ -2061,6 +2157,142 @@ private fun GainAndBufferCard(
                     modifier = Modifier.weight(1f)
                 )
             }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        // Physical Volume Key Hardware DAC Control Sub-Panel (In-App + Optional Zero-Root Accessibility)
+        val (vkBadgeText, vkBadgeColor, vkDescText) = when {
+            !volumeKeyEnabled -> Triple(s.volKeyBadgeOff, TextMuted, s.volKeyDescOff)
+            accessibilityVolumeActive -> Triple(s.volKeyBadgeGlobal, EmeraldLive, s.volKeyDescGlobal)
+            else -> Triple(s.volKeyBadgeFgOnly, CyanPrimary, s.volKeyDescFgOnly)
+        }
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(TileBg)
+                .border(
+                    1.dp,
+                    if (volumeKeyEnabled) CyanBorder.copy(alpha = 0.55f) else TileBorder,
+                    RoundedCornerShape(10.dp)
+                )
+                .padding(horizontal = 10.dp, vertical = 9.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(
+                        text = s.volKeyTitle,
+                        color = TextPrimary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        style = TightTextStyle
+                    )
+                    Text(
+                        text = vkBadgeText,
+                        color = vkBadgeColor,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(vkBadgeColor.copy(alpha = 0.14f))
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                        style = TightTextStyle
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (volumeKeyEnabled) CyanDimBg else CardBg)
+                        .border(
+                            1.dp,
+                            if (volumeKeyEnabled) CyanPrimary.copy(alpha = 0.7f) else CardBorder,
+                            RoundedCornerShape(8.dp)
+                        )
+                        .clickable { onToggleVolumeKeyTakeover(!volumeKeyEnabled) }
+                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = if (volumeKeyEnabled) s.volKeyOn else s.volKeyOff,
+                        color = if (volumeKeyEnabled) CyanPrimary else TextSecondary,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        style = TightTextStyle
+                    )
+                }
+            }
+
+            if (volumeKeyEnabled) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = s.volKeyStepLabel,
+                        color = TextSecondary,
+                        fontSize = 11.sp,
+                        style = TightTextStyle
+                    )
+                    if (accessibilityVolumeActive) {
+                        Text(
+                            text = s.volKeyA11yReadyTag,
+                            color = EmeraldLive,
+                            fontSize = 10.5.sp,
+                            style = TightTextStyle
+                        )
+                    } else {
+                        Text(
+                            text = s.volKeyEnableA11yBtn,
+                            color = CyanPrimary,
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(CyanDimBg)
+                                .border(1.dp, CyanBorder, RoundedCornerShape(6.dp))
+                                .clickable { onOpenAccessibilitySettings() }
+                                .padding(horizontal = 7.dp, vertical = 3.dp),
+                            style = TightTextStyle
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    VOLUME_STEP_PRESETS_DB.forEach { step ->
+                        val selected = kotlin.math.abs(volumeKeyStepDb - step) < 0.05
+                        val label = if (step % 1.0 == 0.0) "${step.toInt()} dB" else "${"%.1f".format(step)} dB"
+                        PillOption(
+                            text = label,
+                            selected = selected,
+                            onClick = { onSelectVolumeKeyStepDb(step) },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = vkDescText,
+                color = if (accessibilityVolumeActive && volumeKeyEnabled) EmeraldLive.copy(alpha = 0.9f) else TextMuted,
+                fontSize = 10.5.sp,
+                lineHeight = 14.sp,
+                style = TightTextStyle
+            )
         }
 
         Spacer(modifier = Modifier.height(12.dp))

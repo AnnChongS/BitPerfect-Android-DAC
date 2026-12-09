@@ -97,6 +97,12 @@ object IssueLogSanitizer {
         "unknown"
     )
 
+    // Local user-storage file paths (prevents ROM logcat lines from leaking local song/folder names;
+    // preserves kernel/system diagnostic paths such as /sys/kernel/debug/... and /dev/bus/usb/...)
+    private val LOCAL_PATH_REGEX = Regex(
+        """(?i)(?:file://)?(?:/storage/emulated/\d+/|/storage/[0-9A-F]{4}-[0-9A-F]{4}/|/sdcard/|/mnt/media_rw/|/data/media/\d+/)[^\s"'\)\],;<>]+"""
+    )
+
     // Matches reverse-DNS package identifiers such as com.vendor.app or jp.co.studio.game
     private val PACKAGE_REGEX = Regex(
         """(?<![A-Za-z0-9_./-])(?:com|net|org|io|jp|cn|co|me|tv|app|de|fr|uk|kr|tw|ru|dev|xyz|gg|pro|music|audio)\.[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+(?![A-Za-z0-9_])"""
@@ -177,6 +183,10 @@ object IssueLogSanitizer {
 
         fun sanitizeLine(raw: String): String {
             var s = raw
+
+            // 0. Redact local user-storage file paths FIRST (so paths containing package-like
+            //    folder segments collapse cleanly into one [LOCAL_PATH_REDACTED] token)
+            s = LOCAL_PATH_REGEX.replace(s, "[LOCAL_PATH_REDACTED]")
 
             // 1. Redact non-allowlisted reverse-DNS package names FIRST (before label replacement
             //    so e.g. com.Reflektone.AstroDX is replaced as one token [pkg#1], never partial!)
