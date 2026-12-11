@@ -488,10 +488,9 @@ class RootDacManager(context: Context) {
 
     fun handleUsbDeviceAttached(device: UsbDevice?, source: String) {
         if (!_autoStartBridgeOnUsbAttach.value || isBouncingXringAdsp) return
+        if (device != null && collectUniqueAudioInterfaces(device).isEmpty()) return
         refreshDevices()
-        val targetDevice = device?.takeIf { collectUniqueAudioInterfaces(it).isNotEmpty() }
-            ?: _discoveredDevices.value.firstOrNull()?.device
-            ?: return
+        val targetDevice = device ?: _discoveredDevices.value.firstOrNull()?.device ?: return
 
         synchronized(autoStartGuardLock) {
             if (activeSession != null && _bridgeState.value.active) {
