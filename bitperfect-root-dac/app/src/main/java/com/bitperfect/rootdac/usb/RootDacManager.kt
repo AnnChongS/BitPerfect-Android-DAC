@@ -175,6 +175,8 @@ class RootDacManager(context: Context) {
         private const val PREFS_NAME = "bitperfect_root_universal_prefs"
         private const val KEY_CAPTURE_SCOPE = "capture_scope_mode"
         private const val KEY_SELECTED_APP_PKG = "selected_app_pkg"
+        private const val KEY_AUTO_START_ON_USB_ATTACH = "auto_start_bridge_on_usb_attach"
+        private const val AUTO_START_DEBOUNCE_MS = 2500L
         private const val ACTION_USB_PERMISSION = "com.bitperfect.rootdac.ACTION_USB_PERMISSION"
         private const val USB_AUDIO_SUBCLASS_CONTROL = 1
         private const val USB_AUDIO_SUBCLASS_STREAMING = 2
@@ -202,6 +204,17 @@ class RootDacManager(context: Context) {
 
     @Volatile
     private var pendingAutoStartBridge = false
+
+    @Volatile
+    private var rootAccessConfirmed: Boolean = false
+
+    @Volatile
+    private var pendingUsbAttachDevice: UsbDevice? = null
+
+    @Volatile
+    private var lastAutoStartTriggerElapsedMs: Long = 0L
+
+    private val autoStartGuardLock = Any()
 
     // Xiaomi XRING Root Kernel ADSP Bypass (debugfs audio_debug/audio_usb)
     @Volatile
@@ -246,6 +259,11 @@ class RootDacManager(context: Context) {
         CaptureScopeMode.fromCode(prefs.getString(KEY_CAPTURE_SCOPE, CaptureScopeMode.GLOBAL_MEDIA.code))
     )
     val captureScopeMode: StateFlow<CaptureScopeMode> = _captureScopeMode.asStateFlow()
+
+    private val _autoStartBridgeOnUsbAttach = MutableStateFlow(
+        prefs.getBoolean(KEY_AUTO_START_ON_USB_ATTACH, true)
+    )
+    val autoStartBridgeOnUsbAttach: StateFlow<Boolean> = _autoStartBridgeOnUsbAttach.asStateFlow()
 
     private val _selectedApp = MutableStateFlow<InstalledAudioApp?>(null)
     val selectedApp: StateFlow<InstalledAudioApp?> = _selectedApp.asStateFlow()
@@ -345,12 +363,19 @@ class RootDacManager(context: Context) {
                         appendLog(1, "KT", "检测到 USB 设备接入: ${dev?.let(::deviceDisplayName) ?: "unknown"}")
                     }
                     refreshDevices()
+                    if (!isBouncingXringAdsp) {
+                        handleUsbDeviceAttached(dev, "hotplug_receiver")
+                    }
                 }
                 UsbManager.ACTION_USB_DEVICE_DETACHED -> {
                     val dev = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
                     if (isBouncingXringAdsp) {
                         appendLog(0, "XRING", "ADSP 旁路重枚举中，忽略瞬态 USB 断连事件")
                         return
+                    }
+                    synchronized(autoStartGuardLock) {
+                        pendingUsbAttachDevice = null
+                        lastAutoStartTriggerElapsedMs = 0L
                     }
                     appendLog(2, "KT", "检测到 USB 设备拔出: ${dev?.let(::deviceDisplayName) ?: "unknown"}")
                     if (dev != null && activeSession?.device?.deviceId == dev.deviceId) {
@@ -434,6 +459,7 @@ class RootDacManager(context: Context) {
     }
 
     fun onRootAccessConfirmed() {
+        rootAccessConfirmed = true
         if (socProfile.vendor == SocVendor.XRING &&
             xringBypassStatus.value.state in setOf(
                 XringBypassState.NO_ROOT,
@@ -443,6 +469,62 @@ class RootDacManager(context: Context) {
         ) {
             scope.launch {
                 initializeXringBypassOnStartup()
+            }
+        }
+        val queued = synchronized(autoStartGuardLock) {
+            pendingUsbAttachDevice.also { pendingUsbAttachDevice = null }
+        }
+        if (queued != null) {
+            handleUsbDeviceAttached(queued, "root_confirmed")
+        }
+    }
+
+    fun setAutoStartBridgeOnUsbAttach(enabled: Boolean) {
+        if (_autoStartBridgeOnUsbAttach.value == enabled) return
+        _autoStartBridgeOnUsbAttach.value = enabled
+        prefs.edit().putBoolean(KEY_AUTO_START_ON_USB_ATTACH, enabled).apply()
+        appendLog(1, "KT", "Auto-Start Bridge on USB Attach: ${if (enabled) "ON" else "OFF"}")
+    }
+
+    fun handleUsbDeviceAttached(device: UsbDevice?, source: String) {
+        if (!_autoStartBridgeOnUsbAttach.value || isBouncingXringAdsp) return
+        refreshDevices()
+        val targetDevice = device?.takeIf { collectUniqueAudioInterfaces(it).isNotEmpty() }
+            ?: _discoveredDevices.value.firstOrNull()?.device
+            ?: return
+
+        synchronized(autoStartGuardLock) {
+            if (activeSession != null && _bridgeState.value.active) {
+                appendLog(1, "KT", "Auto-Start ($source): bridge already active, skipped")
+                return
+            }
+            val conn = _connectionState.value
+            if (conn is DacConnectionState.Connecting || conn is DacConnectionState.RequestingPermission) {
+                return
+            }
+            if (!rootAccessConfirmed) {
+                pendingUsbAttachDevice = targetDevice
+                appendLog(1, "KT", "Auto-Start ($source): queued awaiting Root confirmation")
+                return
+            }
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastAutoStartTriggerElapsedMs < AUTO_START_DEBOUNCE_MS) {
+                return
+            }
+            lastAutoStartTriggerElapsedMs = now
+            pendingUsbAttachDevice = null
+        }
+
+        if (activeSession != null && activeSession?.device?.deviceId == targetDevice.deviceId) {
+            appendLog(1, "KT", "Auto-Start ($source): DAC already claimed, starting bridge...")
+            scope.launch {
+                startBridgeWithActiveSessionInternal()
+            }
+        } else {
+            appendLog(1, "KT", "Auto-Start ($source): claiming ${deviceDisplayName(targetDevice)} & starting bridge...")
+            scope.launch {
+                val readyDev = prepareXringDeviceForConnect(targetDevice) ?: return@launch
+                requestConnectDirect(readyDev, autoStartBridge = true)
             }
         }
     }

@@ -6,6 +6,8 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.hardware.usb.UsbDevice
+import android.hardware.usb.UsbManager
 import android.net.Uri
 import android.os.Bundle
 import android.os.PowerManager
@@ -79,6 +81,10 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        if (savedInstanceState == null) {
+            handleIncomingUsbAttachIntent(intent, "activity_onCreate")
+        }
+
         refreshBatteryOptStatus()
 
         setContent {
@@ -95,6 +101,7 @@ class MainActivity : ComponentActivity() {
                 val bridgeState by rootDacManager.bridgeState.collectAsState()
                 val engineMode by rootDacManager.engineMode.collectAsState()
                 val captureScopeMode by rootDacManager.captureScopeMode.collectAsState()
+                val autoStartBridgeOnUsbAttach by rootDacManager.autoStartBridgeOnUsbAttach.collectAsState()
                 val selectedApp by rootDacManager.selectedApp.collectAsState()
                 val trackedPlayer by rootDacManager.trackedPlayer.collectAsState()
                 val installedApps by rootDacManager.installedApps.collectAsState()
@@ -131,6 +138,7 @@ class MainActivity : ComponentActivity() {
                     bridgeState = bridgeState,
                     engineMode = engineMode,
                     captureScopeMode = captureScopeMode,
+                    autoStartBridgeOnUsbAttach = autoStartBridgeOnUsbAttach,
                     selectedApp = selectedApp,
                     trackedPlayer = trackedPlayer,
                     installedApps = installedApps,
@@ -154,6 +162,7 @@ class MainActivity : ComponentActivity() {
                     onRequestBatteryOptExemption = { requestIgnoreBatteryOptimizations() },
                     onConnectDevice = { rootDacManager.requestConnect(it.device) },
                     onDisconnect = { rootDacManager.disconnect() },
+                    onToggleAutoStartBridge = { enabled -> rootDacManager.setAutoStartBridgeOnUsbAttach(enabled) },
                     onStartRootBridge = { rootDacManager.startRootLoopbackBridge() },
                     onStopRootBridge = { rootDacManager.stopRootLoopbackBridge() },
                     onSelectBridgeBitDepth = { bits -> rootDacManager.setPreferredBridgeBitDepth(bits) },
@@ -192,6 +201,18 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingUsbAttachIntent(intent, "activity_onNewIntent")
+    }
+
+    private fun handleIncomingUsbAttachIntent(intent: Intent?, source: String) {
+        if (intent?.action != UsbManager.ACTION_USB_DEVICE_ATTACHED) return
+        val device = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
+        rootDacManager.handleUsbDeviceAttached(device, source)
     }
 
     override fun onResume() {
