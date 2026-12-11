@@ -34,6 +34,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -145,6 +147,7 @@ fun RootDacDashboardScreen(
     volumeDb: Double,
     bufferDurationMs: Int,
     preferredBridgeBitDepth: Int,
+    autoStartBridgeOnUsbAttach: Boolean,
     logs: List<LogEntry>,
     onToggleLanguage: () -> Unit,
     onSelectLanguagePref: (LanguagePref) -> Unit,
@@ -157,6 +160,7 @@ fun RootDacDashboardScreen(
     onRequestBatteryOptExemption: () -> Unit,
     onConnectDevice: (DiscoveredUsbAudioDevice) -> Unit,
     onDisconnect: () -> Unit,
+    onToggleAutoStartBridge: (Boolean) -> Unit,
     onStartRootBridge: () -> Unit,
     onStopRootBridge: () -> Unit,
     onSelectBridgeBitDepth: (Int) -> Unit,
@@ -221,9 +225,11 @@ fun RootDacDashboardScreen(
                     devices = devices,
                     connectionState = connectionState,
                     bridgeActive = bridgeState.active,
+                    autoStartBridgeOnUsbAttach = autoStartBridgeOnUsbAttach,
                     onRefreshDevices = onRefreshDevices,
                     onConnectDevice = onConnectDevice,
-                    onDisconnect = onDisconnect
+                    onDisconnect = onDisconnect,
+                    onToggleAutoStartBridge = onToggleAutoStartBridge
                 )
             }
 
@@ -587,9 +593,11 @@ private fun UsbHardwareCard(
     devices: List<DiscoveredUsbAudioDevice>,
     connectionState: DacConnectionState,
     bridgeActive: Boolean,
+    autoStartBridgeOnUsbAttach: Boolean,
     onRefreshDevices: () -> Unit,
     onConnectDevice: (DiscoveredUsbAudioDevice) -> Unit,
-    onDisconnect: () -> Unit
+    onDisconnect: () -> Unit,
+    onToggleAutoStartBridge: (Boolean) -> Unit
 ) {
     SectionCard {
         Row(
@@ -738,6 +746,51 @@ private fun UsbHardwareCard(
                     )
                 }
             }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(TileBg)
+                .border(1.dp, TileBorder, RoundedCornerShape(12.dp))
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    text = s.autoStartBridgeTitle,
+                    color = TextPrimary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    lineHeight = 17.sp,
+                    style = TightTextStyle
+                )
+                Text(
+                    text = s.autoStartBridgeSub,
+                    color = TextSecondary,
+                    fontSize = 11.sp,
+                    lineHeight = 14.sp,
+                    style = TightTextStyle
+                )
+            }
+            Switch(
+                checked = autoStartBridgeOnUsbAttach,
+                onCheckedChange = onToggleAutoStartBridge,
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = Color(0xFF041A24),
+                    checkedTrackColor = CyanPrimary,
+                    uncheckedThumbColor = TextSecondary,
+                    uncheckedTrackColor = TileBorder,
+                    uncheckedBorderColor = TileBorder
+                )
+            )
         }
     }
 }
