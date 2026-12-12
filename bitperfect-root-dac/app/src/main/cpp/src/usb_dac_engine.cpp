@@ -661,7 +661,7 @@ size_t UsbDacEngine::computeHardMaxBufferBytes(
 ) const {
     if (sampleRate == 0 || frameBytes == 0 || targetBytes == 0) return 0u;
     const int curTargetMs = bufferDurationMs_.load(std::memory_order_relaxed);
-    const size_t extraMs = burstMode ? 360u : ((curTargetMs <= 85) ? 20u : 90u);
+    const size_t extraMs = burstMode ? 550u : ((curTargetMs <= 85) ? 20u : 90u);
     const size_t extraBytes =
         ((static_cast<size_t>(sampleRate) * extraMs) / 1000u) * frameBytes;
     const size_t maxSafe = (ringBuffer_.capacity() * 3u) / 4u;
@@ -1124,10 +1124,12 @@ size_t UsbDacEngine::pushCapturedPcmFrames(const uint8_t* data, size_t frameCoun
 
     // Dual-clock drift servo (frame-proportional, 100% Bit-Perfect inside deadband!):
     //  - Inside [lowWatermark, highWatermark]: driftDir == 0 -> single-pass Bit-Perfect memcpy/pack.
-    //  - LSPosed Direct (burstMode=true): deadband [15% * target, target + 160ms] absorbs normal
-    //    320-371ms Android DeepBuffer startup/steady bursts with ZERO modification, while any
-    //    sustained Speaker-vs-USB clock drift or underrun pile-up past highWatermark is smoothly
-    //    pulled back at ~1.0-2.6 ms/s (inaudible, sample-rate & chunk-size independent!).
+    //  - LSPosed Direct (burstMode=true): NEVER drop individual PCM samples (driftDir == -1 disabled)!
+    //    MediaTek MT6991 & ColorOS 17 Speaker DeepBuffers burst to 550-610ms at startup; single-sample
+    //    drops at 384-1024 frame strides cause 45-125 step discontinuities/sec (audible crackle/noise
+    //    across all sample rates). Instead, large bursts sit untouched inside the 4MB SPSC ring buffer
+    //    with drift(+0/-0) 100% Bit-Perfect fidelity, backed by LspDirectServer TCP flow control and
+    //    [LATENCY-GUARD] click-free 3ms fade trim if multi-hour crystal drift ever hits hardMax.
     //  - Root Loopback Low-Latency (!burstMode && target <= 85ms): tight constant-offset PLL lock
     //    centered at 60% of target (±3.5 ms deadband) so r_submix software timer drift (+400 ppm)
     //    is continuously absorbed instead of climbing +20 ms and snapping -20 ms!
@@ -1143,8 +1145,6 @@ size_t UsbDacEngine::pushCapturedPcmFrames(const uint8_t* data, size_t frameCoun
         size_t highWatermark = 0u;
         if (burstMode) {
             lowWatermark = (targetBytes * 15u) / 100u;
-            highWatermark = targetBytes +
-                (static_cast<size_t>(captureSampleRate_) * 160u / 1000u) * dacFrameBytes;
         } else if (loopbackLowLatency) {
             const size_t centerBytes = ((targetBytes * 60u / 100u) / dacFrameBytes) * dacFrameBytes;
             const size_t halfBandBytes =
@@ -1166,7 +1166,7 @@ size_t UsbDacEngine::pushCapturedPcmFrames(const uint8_t* data, size_t frameCoun
             } else {
                 driftStrideFrames = 2048u; // Gentle +488 ppm (+0.5 ms/s) underrun cushion
             }
-        } else if (currentAvail > highWatermark) {
+        } else if (!burstMode && currentAvail > highWatermark) {
             driftDir = -1;
             const size_t excessBytes = currentAvail - highWatermark;
             const double excessMs = (captureSampleRate_ > 0)

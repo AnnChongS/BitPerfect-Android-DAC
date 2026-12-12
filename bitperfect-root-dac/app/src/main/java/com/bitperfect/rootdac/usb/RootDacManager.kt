@@ -1618,7 +1618,8 @@ class RootDacManager(context: Context) {
 
     private suspend fun applyHardwareVolumeDb(db: Double) {
         volumeWriteMutex.withLock {
-            if (activeSession == null) return
+            val session = activeSession ?: return
+            if (!session.profile.hasHardwareVolume) return
             if (db == lastAppliedVolumeDb) return
             val res = NativeUsbAudioBridge.setHardwareVolumeDb(db)
             if (res.isSuccess) {

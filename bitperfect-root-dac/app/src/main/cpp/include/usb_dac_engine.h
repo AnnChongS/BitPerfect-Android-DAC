@@ -69,8 +69,9 @@ public:
     // drains in-flight URBs in ~4ms, resets SPSC ring buffer, and re-arms pre-fill gate).
     void flushCaptureBuffer();
 
-    // Enables burst-friendly SPSC headroom (deadband up to target + 160ms, hard ceiling target + 360ms)
-    // when receiving in-process AudioTrack startup bursts via LSPosed Direct mode.
+    // Enables burst-friendly Bit-Perfect SPSC headroom (never drops single PCM samples,
+    // hard ceiling target + 550ms) when receiving large Speaker-HAL DeepBuffer bursts
+    // via LSPosed Direct mode (e.g. MediaTek MT6991 ~550-610ms bursts).
     void setDirectBurstMode(bool enabled) {
         directBurstMode_.store(enabled, std::memory_order_release);
     }

@@ -370,8 +370,10 @@ class LspDirectServer(
                             val validBytes = wholeFrames * stereoFrameBytes
 
                             // Zero-allocation 20ns primitive JNI check: dynamic TCP backpressure tied to user buffer preset
+                            // Leaves ample headroom above large MediaTek MT6991 / ColorOS DeepBuffer bursts (~550-610ms)
+                            // while remaining safely below C++ burstMode hardMax (targetMs + 550ms).
                             val targetMs = NativeUsbAudioBridge.getTargetBufferMs().coerceIn(60, 600)
-                            val throttleCeilingMs = (targetMs + 300).coerceIn(460, 880).toDouble()
+                            val throttleCeilingMs = (targetMs + 420).coerceIn(520, 920).toDouble()
                             var guardSpins = 0
                             while (running.get() && guardSpins < 30) {
                                 val bufMs = NativeUsbAudioBridge.getBufferedDurationMs()
