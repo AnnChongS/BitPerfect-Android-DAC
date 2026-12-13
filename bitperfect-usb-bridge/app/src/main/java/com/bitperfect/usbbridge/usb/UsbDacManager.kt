@@ -44,6 +44,7 @@ import com.bitperfect.usbbridge.shizuku.ShizukuConnectionState
 import com.bitperfect.usbbridge.shizuku.ShizukuController
 import com.bitperfect.usbbridge.shizuku.ShizukuSpecSniffer
 import com.bitperfect.usbbridge.shizuku.SnifferStatus
+import com.bitperfect.usbbridge.tile.BridgeQsTileHelper
 import com.bitperfect.usbbridge.util.IssueLogSanitizer
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -239,6 +240,10 @@ class UsbDacManager(context: Context) {
         private const val KEY_SELECTED_APP_PKG = "selected_app_pkg"
         private const val KEY_VOLUME_KEY_ENABLED = "volume_key_takeover_enabled"
         private const val KEY_VOLUME_KEY_STEP_DB = "volume_key_step_db"
+        private const val KEY_SAFE_VOLUME_MEMORY_ENABLED = "dac_safe_volume_memory_enabled"
+        private const val KEY_DAC_VOLUME_PREFIX = "dac_vol_db_"
+        private const val DEFAULT_SAFE_STARTUP_VOLUME_DB = -20.0
+        private const val RHYTHM_GAME_BUFFER_MS = 60
 
         private const val ACTION_USB_PERMISSION = "com.bitperfect.usbbridge.ACTION_USB_PERMISSION"
         private const val ACTION_VOLUME_CHANGED = "android.media.VOLUME_CHANGED_ACTION"
@@ -439,6 +444,14 @@ class UsbDacManager(context: Context) {
     )
     val volumeKeyStepDb: StateFlow<Double> = _volumeKeyStepDb.asStateFlow()
 
+    private val _safeVolumeMemoryEnabled = MutableStateFlow(
+        prefs.getBoolean(KEY_SAFE_VOLUME_MEMORY_ENABLED, true)
+    )
+    val safeVolumeMemoryEnabled: StateFlow<Boolean> = _safeVolumeMemoryEnabled.asStateFlow()
+
+    @Volatile
+    private var preGameHiFiBufferMs: Int = 250
+
     val accessibilityVolumeActive: StateFlow<Boolean> = VolumeKeyAccessibilityService.serviceConnected
 
     private val _inAppVolumeHud = MutableStateFlow<VolumeHudState?>(null)
@@ -545,6 +558,7 @@ class UsbDacManager(context: Context) {
                     appendLog(1, "KT", "检测到 USB 接入: ${dev?.let(::deviceDisplayName) ?: "unknown"}")
                     refreshDevices()
                     refreshSystemMusicVolume()
+                    BridgeQsTileHelper.requestUpdates(appContext)
                 }
                 UsbManager.ACTION_USB_DEVICE_DETACHED -> {
                     val dev = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
@@ -570,6 +584,7 @@ class UsbDacManager(context: Context) {
                     }
                     refreshDevices()
                     refreshSystemMusicVolume()
+                    BridgeQsTileHelper.requestUpdates(appContext)
                 }
                 ACTION_VOLUME_CHANGED -> {
                     refreshSystemMusicVolume()
@@ -1287,7 +1302,11 @@ class UsbDacManager(context: Context) {
     // USB Discovery & Connection (Deferred Claim + Progressive Safe Detach)
     // -------------------------------------------------------------------------
 
-    fun refreshDevices() {
+    fun refreshDevicesQuietly() {
+        refreshDevices(silentLog = true)
+    }
+
+    fun refreshDevices(silentLog: Boolean = false) {
         val allUsbDevices = usbManager.deviceList.values
         val audioDevices = allUsbDevices
             .mapNotNull { dev ->
@@ -1319,7 +1338,9 @@ class UsbDacManager(context: Context) {
             .sortedBy { it.displayName }
 
         _discoveredDevices.value = audioDevices
-        appendLog(1, "KT", "扫描 USB 总线: 发现 ${audioDevices.size} 台 USB Audio DAC")
+        if (!silentLog) {
+            appendLog(1, "KT", "扫描 USB 总线: 发现 ${audioDevices.size} 台 USB Audio DAC")
+        }
 
         if (audioDevices.isEmpty()) {
             _xringHubDisclaimerActive.value = false
@@ -1485,7 +1506,7 @@ class UsbDacManager(context: Context) {
         )
     }
 
-    private fun openUsbSessionLocked(device: UsbDevice, initialVolumeDb: Double = 0.0): ActiveUsbSession? {
+    private fun openUsbSessionLocked(device: UsbDevice, initialVolumeDb: Double? = null): ActiveUsbSession? {
         activeSession?.let { return it }
         if (enforceXringDirectUsbBlock(device)) return null
 
@@ -1524,12 +1545,18 @@ class UsbDacManager(context: Context) {
             "已打开 UsbDeviceConnection: $name (fd=$fd)，执行 C++ $claimModeLog..."
         )
 
+        val (targetInitVolDb, wasRememberedVol) = if (initialVolumeDb != null) {
+            initialVolumeDb to true
+        } else {
+            resolveStartupVolumeDb(vidPid)
+        }
+
         val inspectResult = NativeUsbAudioBridge.openAndInspect(
             fd = fd,
             vendorId = device.vendorId,
             productId = device.productId,
             fallbackName = name,
-            initialVolumeDb = initialVolumeDb,
+            initialVolumeDb = targetInitVolDb,
             isQualcommPlatform = socProfile.useQualcommPalPreWarm
         )
 
@@ -1542,8 +1569,28 @@ class UsbDacManager(context: Context) {
                 )
                 activeSession = session
                 armedDevice = device
-                lastAppliedVolumeDb = initialVolumeDb
-                _volumeDb.value = initialVolumeDb
+                if (inspectResult.profile.hasHardwareVolume) {
+                    val appliedDb = targetInitVolDb.coerceIn(
+                        inspectResult.profile.volumeMinDb ?: -60.0,
+                        inspectResult.profile.volumeMaxDb ?: 0.0
+                    )
+                    lastAppliedVolumeDb = appliedDb
+                    _volumeDb.value = appliedDb
+                    if (initialVolumeDb == null && _safeVolumeMemoryEnabled.value) {
+                        appendLog(
+                            1,
+                            "KT",
+                            if (wasRememberedVol) {
+                                "已恢复小尾巴 [$vidPid] 记忆音量: ${"%.1f".format(appliedDb)} dB"
+                            } else {
+                                "首次接入小尾巴 [$vidPid]：已应用防炸耳安全起音 ${"%.1f".format(appliedDb)} dB"
+                            }
+                        )
+                    }
+                } else {
+                    lastAppliedVolumeDb = 0.0
+                    _volumeDb.value = 0.0
+                }
                 NativeUsbAudioBridge.setBufferDurationMs(_bufferDurationMs.value)
 
                 if (!_bridgeState.value.active) {
@@ -1560,6 +1607,7 @@ class UsbDacManager(context: Context) {
                 )
                 startTelemetryPolling()
                 refreshDevices()
+                BridgeQsTileHelper.requestUpdates(appContext)
                 session
             }
             is InspectResult.Failure -> {
@@ -1855,6 +1903,7 @@ class UsbDacManager(context: Context) {
                     _bridgeState.value = nextState
                     resetAutoHealWindow()
                     nextState.formatPathSummary()?.let { UsbBridgeService.updateStatus(appContext, it) }
+                    BridgeQsTileHelper.requestUpdates(appContext)
                 } else {
                     _bridgeState.value = AudioBridgeState(
                         active = true,
@@ -1870,6 +1919,7 @@ class UsbDacManager(context: Context) {
                         trackSpec = initialSpec,
                         targetUidOverride = targetUid
                     )
+                    BridgeQsTileHelper.requestUpdates(appContext)
                 }
 
                 if (mode == BridgeOperatingMode.SHIZUKU_AUTO && shizukuReady) {
@@ -2219,7 +2269,7 @@ class UsbDacManager(context: Context) {
         val session = activeSession
         if (session != null) {
             NativeUsbAudioBridge.stopStream()
-            if (session.profile.hasHardwareVolume) {
+            if (releaseUsbToStandby && session.profile.hasHardwareVolume) {
                 NativeUsbAudioBridge.setHardwareVolumeDb(0.0)
                 lastAppliedVolumeDb = 0.0
                 _volumeDb.value = 0.0
@@ -2266,6 +2316,7 @@ class UsbDacManager(context: Context) {
             operatingMode = _operatingMode.value,
             statusMessage = "已停止"
         )
+        BridgeQsTileHelper.requestUpdates(appContext)
     }
 
     // -------------------------------------------------------------------------
@@ -2504,6 +2555,48 @@ class UsbDacManager(context: Context) {
         }
     }
 
+    fun setSafeVolumeMemoryEnabled(enabled: Boolean) {
+        if (_safeVolumeMemoryEnabled.value == enabled) return
+        _safeVolumeMemoryEnabled.value = enabled
+        prefs.edit().putBoolean(KEY_SAFE_VOLUME_MEMORY_ENABLED, enabled).apply()
+        appendLog(
+            1,
+            "KT",
+            if (enabled) {
+                "小尾巴安全音量记忆已开启（按 VID:PID 记忆硬件音量 · 新小尾巴默认 ${"%.1f".format(DEFAULT_SAFE_STARTUP_VOLUME_DB)} dB 安全起音）"
+            } else {
+                "小尾巴安全音量记忆已关闭（后续接入默认 0.0 dB，换插高敏耳机请注意音量）"
+            }
+        )
+        if (enabled) {
+            activeSession?.let { persistVolumeForSession(it, _volumeDb.value) }
+        }
+    }
+
+    private fun resolveStartupVolumeDb(vidPid: String): Pair<Double, Boolean> {
+        if (!_safeVolumeMemoryEnabled.value) {
+            return 0.0 to false
+        }
+        val key = "$KEY_DAC_VOLUME_PREFIX$vidPid"
+        if (prefs.contains(key)) {
+            val saved = prefs.getFloat(key, DEFAULT_SAFE_STARTUP_VOLUME_DB.toFloat()).toDouble()
+            if (saved.isFinite()) {
+                val quantized = (Math.round(saved * 2.0) / 2.0).coerceIn(-80.0, 0.0)
+                return quantized to true
+            }
+        }
+        return DEFAULT_SAFE_STARTUP_VOLUME_DB to false
+    }
+
+    private fun persistVolumeForSession(session: ActiveUsbSession, db: Double) {
+        if (!_safeVolumeMemoryEnabled.value) return
+        if (!session.profile.hasHardwareVolume) return
+        if (!db.isFinite()) return
+        val vidPid = "%04X:%04X".format(session.device.vendorId, session.device.productId)
+        val quantized = (Math.round(db * 2.0) / 2.0).coerceIn(-80.0, 0.0)
+        prefs.edit().putFloat("$KEY_DAC_VOLUME_PREFIX$vidPid", quantized.toFloat()).apply()
+    }
+
     private suspend fun applyHardwareVolumeDb(db: Double, force: Boolean = false) {
         volumeWriteMutex.withLock {
             val session = activeSession ?: return
@@ -2513,7 +2606,10 @@ class UsbDacManager(context: Context) {
                 return
             }
             NativeUsbAudioBridge.setHardwareVolumeDb(quantized)
-                .onSuccess { lastAppliedVolumeDb = quantized }
+                .onSuccess {
+                    lastAppliedVolumeDb = quantized
+                    persistVolumeForSession(session, quantized)
+                }
                 .onFailure { err -> appendLog(2, "KT", "硬件音量调节失败: ${err.message}") }
         }
     }
@@ -2525,13 +2621,31 @@ class UsbDacManager(context: Context) {
         return db.coerceIn(minDb, maxDb)
     }
 
+    fun isRhythmGameModeActive(): Boolean = _bufferDurationMs.value <= LOW_LATENCY_THRESHOLD_MS
+
+    fun toggleRhythmGameMode() {
+        if (isRhythmGameModeActive()) {
+            val restoreMs = preGameHiFiBufferMs.coerceIn(150, 600)
+            appendLog(1, "QS", "快捷磁贴：已切回 ${restoreMs}ms Hi-Fi 抗抖动模式")
+            setBufferDurationMs(restoreMs)
+        } else {
+            preGameHiFiBufferMs = _bufferDurationMs.value.coerceIn(150, 600)
+            appendLog(1, "QS", "快捷磁贴：已开启 ${RHYTHM_GAME_BUFFER_MS}ms 音游低延迟模式")
+            setBufferDurationMs(RHYTHM_GAME_BUFFER_MS)
+        }
+    }
+
     fun setBufferDurationMs(ms: Int) {
         val clamped = ms.coerceIn(60, 600)
         val prevLowLatency = _bufferDurationMs.value <= LOW_LATENCY_THRESHOLD_MS
         val nextLowLatency = clamped <= LOW_LATENCY_THRESHOLD_MS
+        if (!nextLowLatency) {
+            preGameHiFiBufferMs = clamped
+        }
         _bufferDurationMs.value = clamped
         NativeUsbAudioBridge.setBufferDurationMs(clamped)
         updateTelemetryOnce()
+        BridgeQsTileHelper.requestUpdates(appContext)
 
         if (_bridgeState.value.active && prevLowLatency != nextLowLatency) {
             appendLog(
@@ -2613,6 +2727,7 @@ class UsbDacManager(context: Context) {
                 refreshSystemMusicVolume()
             }
             refreshDevices()
+            BridgeQsTileHelper.requestUpdates(appContext)
         }
     }
 

@@ -2,4 +2,6 @@
 <resources>
     <string name="accessibility_volkey_label">BitPerfect DAC 物理音量键接管</string>
     <string name="accessibility_volkey_desc">仅在 USB DAC 独占接管期间拦截物理音量加减键，直接步进调节 DAC 硬件音量并保持系统媒体音量锁定 100% (0 dB 无损位深)。不读取任何屏幕内容。</string>
+    <string name="qs_tile_bridge_label">BitPerfect 直通</string>
+    <string name="qs_tile_game_label">音游 60ms 模式</string>
 </resources>

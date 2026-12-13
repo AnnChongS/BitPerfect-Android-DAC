@@ -85,6 +85,7 @@ class MainActivity : ComponentActivity() {
 
         if (savedInstanceState == null) {
             handleIncomingUsbAttachIntent(intent, "activity_onCreate")
+            handleQuickSettingsStartIntent(intent)
         }
 
         refreshBatteryOptStatus()
@@ -115,6 +116,7 @@ class MainActivity : ComponentActivity() {
                 val volumeDb by rootDacManager.volumeDb.collectAsState()
                 val volumeKeyEnabled by rootDacManager.volumeKeyEnabled.collectAsState()
                 val volumeKeyStepDb by rootDacManager.volumeKeyStepDb.collectAsState()
+                val safeVolumeMemoryEnabled by rootDacManager.safeVolumeMemoryEnabled.collectAsState()
                 val volumeKeyStatus by rootDacManager.volumeKeyStatus.collectAsState()
                 val inAppVolumeHud by rootDacManager.inAppVolumeHud.collectAsState()
                 val bufferDurationMs by rootDacManager.bufferDurationMs.collectAsState()
@@ -157,6 +159,7 @@ class MainActivity : ComponentActivity() {
                     volumeDb = volumeDb,
                     volumeKeyEnabled = volumeKeyEnabled,
                     volumeKeyStepDb = volumeKeyStepDb,
+                    safeVolumeMemoryEnabled = safeVolumeMemoryEnabled,
                     volumeKeyStatus = volumeKeyStatus,
                     canDrawOverlayHud = canDrawOverlayHud,
                     inAppVolumeHud = inAppVolumeHud,
@@ -195,6 +198,7 @@ class MainActivity : ComponentActivity() {
                     onVolumeChangeFinished = { rootDacManager.commitHardwareVolumeDb() },
                     onToggleVolumeKeyTakeover = { enabled -> rootDacManager.setVolumeKeyEnabled(enabled) },
                     onSelectVolumeKeyStepDb = { step -> rootDacManager.setVolumeKeyStepDb(step) },
+                    onToggleSafeVolumeMemory = { enabled -> rootDacManager.setSafeVolumeMemoryEnabled(enabled) },
                     onRequestOverlayHudPermission = { openOverlayPermissionSettings() },
                     onBufferMsChange = { ms -> rootDacManager.setBufferDurationMs(ms) },
                     onClearLogs = { rootDacManager.clearLogs() },
@@ -222,12 +226,26 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleIncomingUsbAttachIntent(intent, "activity_onNewIntent")
+        handleQuickSettingsStartIntent(intent)
     }
 
     private fun handleIncomingUsbAttachIntent(intent: Intent?, source: String) {
         if (intent?.action != UsbManager.ACTION_USB_DEVICE_ATTACHED) return
         val device = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
         rootDacManager.handleUsbDeviceAttached(device, source)
+    }
+
+    private fun handleQuickSettingsStartIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra(EXTRA_QS_START_BRIDGE, false) != true) return
+        intent.removeExtra(EXTRA_QS_START_BRIDGE)
+        rootDacManager.refreshDevicesQuietly()
+        if (!rootDacManager.bridgeState.value.active) {
+            rootDacManager.startRootLoopbackBridge()
+        }
+    }
+
+    companion object {
+        const val EXTRA_QS_START_BRIDGE = "com.bitperfect.rootdac.EXTRA_QS_START_BRIDGE"
     }
 
     override fun onResume() {

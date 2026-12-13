@@ -5,4 +5,6 @@
     <string name="notif_channel_desc">保持外接 USB 解码耳放独占连接与全应用 192kHz 源码直通后台运行</string>
     <string name="notif_action_release">释放 DAC</string>
     <string name="xposed_description">全音乐/音声软件 24-bit/192kHz 进程内无损源码直截引擎 (绕过 Android r_submix 48kHz 上限与 AudioFlinger)</string>
+    <string name="qs_tile_bridge_label">BitPerfect 直通</string>
+    <string name="qs_tile_game_label">音游 40ms 模式</string>
 </resources>

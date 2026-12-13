@@ -150,6 +150,7 @@ fun UsbBridgeDashboardScreen(
     volumeDb: Double,
     volumeKeyEnabled: Boolean,
     volumeKeyStepDb: Double,
+    safeVolumeMemoryEnabled: Boolean,
     accessibilityVolumeActive: Boolean,
     inAppVolumeHud: VolumeHudState?,
     bufferDurationMs: Int,
@@ -184,6 +185,7 @@ fun UsbBridgeDashboardScreen(
     onVolumeChangeFinished: () -> Unit,
     onToggleVolumeKeyTakeover: (Boolean) -> Unit,
     onSelectVolumeKeyStepDb: (Double) -> Unit,
+    onToggleSafeVolumeMemory: (Boolean) -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
     onBufferMsChange: (Int) -> Unit,
     onClearLogs: () -> Unit,
@@ -320,6 +322,7 @@ fun UsbBridgeDashboardScreen(
                     volumeDb = volumeDb,
                     volumeKeyEnabled = volumeKeyEnabled,
                     volumeKeyStepDb = volumeKeyStepDb,
+                    safeVolumeMemoryEnabled = safeVolumeMemoryEnabled,
                     accessibilityVolumeActive = accessibilityVolumeActive,
                     preferredBitDepth = preferredBridgeBitDepth,
                     bufferDurationMs = bufferDurationMs,
@@ -327,6 +330,7 @@ fun UsbBridgeDashboardScreen(
                     onVolumeChangeFinished = onVolumeChangeFinished,
                     onToggleVolumeKeyTakeover = onToggleVolumeKeyTakeover,
                     onSelectVolumeKeyStepDb = onSelectVolumeKeyStepDb,
+                    onToggleSafeVolumeMemory = onToggleSafeVolumeMemory,
                     onOpenAccessibilitySettings = onOpenAccessibilitySettings,
                     onSelectBitDepth = onSelectBridgeBitDepth,
                     onSelectBufferMs = onBufferMsChange
@@ -2054,6 +2058,7 @@ private fun GainAndBufferCard(
     volumeDb: Double,
     volumeKeyEnabled: Boolean,
     volumeKeyStepDb: Double,
+    safeVolumeMemoryEnabled: Boolean,
     accessibilityVolumeActive: Boolean,
     preferredBitDepth: Int,
     bufferDurationMs: Int,
@@ -2061,6 +2066,7 @@ private fun GainAndBufferCard(
     onVolumeChangeFinished: () -> Unit,
     onToggleVolumeKeyTakeover: (Boolean) -> Unit,
     onSelectVolumeKeyStepDb: (Double) -> Unit,
+    onToggleSafeVolumeMemory: (Boolean) -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
     onSelectBitDepth: (Int) -> Unit,
     onSelectBufferMs: (Int) -> Unit
@@ -2289,6 +2295,82 @@ private fun GainAndBufferCard(
             Text(
                 text = vkDescText,
                 color = if (accessibilityVolumeActive && volumeKeyEnabled) EmeraldLive.copy(alpha = 0.9f) else TextMuted,
+                fontSize = 10.5.sp,
+                lineHeight = 14.sp,
+                style = TightTextStyle
+            )
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        // Per-DAC (VID:PID) Safe Startup Volume Memory Sub-Panel
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(TileBg)
+                .border(
+                    1.dp,
+                    if (safeVolumeMemoryEnabled) EmeraldLive.copy(alpha = 0.45f) else TileBorder,
+                    RoundedCornerShape(10.dp)
+                )
+                .padding(horizontal = 10.dp, vertical = 9.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(
+                        text = s.safeVolTitle,
+                        color = TextPrimary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        style = TightTextStyle
+                    )
+                    Text(
+                        text = if (safeVolumeMemoryEnabled) s.safeVolBadgeOn else s.safeVolBadgeOff,
+                        color = if (safeVolumeMemoryEnabled) EmeraldLive else TextMuted,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background((if (safeVolumeMemoryEnabled) EmeraldLive else TextMuted).copy(alpha = 0.14f))
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                        style = TightTextStyle
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (safeVolumeMemoryEnabled) CyanDimBg else CardBg)
+                        .border(
+                            1.dp,
+                            if (safeVolumeMemoryEnabled) CyanPrimary.copy(alpha = 0.7f) else CardBorder,
+                            RoundedCornerShape(8.dp)
+                        )
+                        .clickable { onToggleSafeVolumeMemory(!safeVolumeMemoryEnabled) }
+                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = if (safeVolumeMemoryEnabled) s.volKeyOn else s.volKeyOff,
+                        color = if (safeVolumeMemoryEnabled) CyanPrimary else TextSecondary,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        style = TightTextStyle
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(5.dp))
+            Text(
+                text = if (safeVolumeMemoryEnabled) s.safeVolDescOn else s.safeVolDescOff,
+                color = if (safeVolumeMemoryEnabled) TextSecondary else TextMuted,
                 fontSize = 10.5.sp,
                 lineHeight = 14.sp,
                 style = TightTextStyle

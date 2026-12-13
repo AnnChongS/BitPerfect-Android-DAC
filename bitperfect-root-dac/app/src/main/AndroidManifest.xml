@@ -83,5 +83,35 @@
             android:stopWithTask="false"
             android:foregroundServiceType="connectedDevice|mediaPlayback" />
 
+        <!-- Quick Settings Tile 1: One-tap start/stop BitPerfect Root DAC bridge -->
+        <service
+            android:name=".tile.BitPerfectBridgeTileService"
+            android:icon="@drawable/ic_qs_bitperfect_bridge"
+            android:label="@string/qs_tile_bridge_label"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.service.quicksettings.ACTIVE_TILE"
+                android:value="false" />
+        </service>
+
+        <!-- Quick Settings Tile 2: One-tap 40ms Rhythm-Game Low-Latency Mode toggle -->
+        <service
+            android:name=".tile.BitPerfectGameModeTileService"
+            android:icon="@drawable/ic_qs_game_mode"
+            android:label="@string/qs_tile_game_label"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.service.quicksettings.ACTIVE_TILE"
+                android:value="false" />
+        </service>
+
     </application>
 </manifest>

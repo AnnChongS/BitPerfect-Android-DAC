@@ -6,4 +6,6 @@
     <string name="notif_action_release">Release DAC</string>
     <string name="accessibility_volkey_label">BitPerfect DAC Volume Keys</string>
     <string name="accessibility_volkey_desc">Intercepts physical Volume Up/Down hardware keys only while an external USB DAC is active, directly adjusting DAC hardware gain while keeping Android media volume locked at 100% (0 dB). Does NOT read screen content.</string>
+    <string name="qs_tile_bridge_label">BitPerfect Bridge</string>
+    <string name="qs_tile_game_label">60ms Game Mode</string>
 </resources>

@@ -33,6 +33,7 @@ import com.bitperfect.usbbridge.i18n.EnUsbBridgeStrings
 import com.bitperfect.usbbridge.i18n.ZhUsbBridgeStrings
 import com.bitperfect.usbbridge.ui.UsbBridgeDashboardScreen
 import com.bitperfect.usbbridge.usb.CaptureScopeMode
+import com.bitperfect.usbbridge.usb.DacConnectionState
 import com.bitperfect.usbbridge.usb.UsbDacManager
 
 private val BridgeDarkColors = darkColorScheme(
@@ -99,6 +100,9 @@ class MainActivity : ComponentActivity() {
 
         usbDacManager = (application as BitPerfectApp).usbDacManager
         refreshBatteryOptStatus()
+        if (savedInstanceState == null) {
+            handleQuickSettingsAutoStartIntent(intent)
+        }
 
         setContent {
             MaterialTheme(colorScheme = BridgeDarkColors) {
@@ -128,6 +132,7 @@ class MainActivity : ComponentActivity() {
                 val volumeDb by usbDacManager.volumeDb.collectAsState()
                 val volumeKeyEnabled by usbDacManager.volumeKeyEnabled.collectAsState()
                 val volumeKeyStepDb by usbDacManager.volumeKeyStepDb.collectAsState()
+                val safeVolumeMemoryEnabled by usbDacManager.safeVolumeMemoryEnabled.collectAsState()
                 val accessibilityVolumeActive by usbDacManager.accessibilityVolumeActive.collectAsState()
                 val inAppVolumeHud by usbDacManager.inAppVolumeHud.collectAsState()
                 val bufferDurationMs by usbDacManager.bufferDurationMs.collectAsState()
@@ -166,6 +171,7 @@ class MainActivity : ComponentActivity() {
                     volumeDb = volumeDb,
                     volumeKeyEnabled = volumeKeyEnabled,
                     volumeKeyStepDb = volumeKeyStepDb,
+                    safeVolumeMemoryEnabled = safeVolumeMemoryEnabled,
                     accessibilityVolumeActive = accessibilityVolumeActive,
                     inAppVolumeHud = inAppVolumeHud,
                     bufferDurationMs = bufferDurationMs,
@@ -210,6 +216,7 @@ class MainActivity : ComponentActivity() {
                     onVolumeChangeFinished = { usbDacManager.commitHardwareVolumeDb() },
                     onToggleVolumeKeyTakeover = { enabled -> usbDacManager.setVolumeKeyEnabled(enabled) },
                     onSelectVolumeKeyStepDb = { step -> usbDacManager.setVolumeKeyStepDb(step) },
+                    onToggleSafeVolumeMemory = { enabled -> usbDacManager.setSafeVolumeMemoryEnabled(enabled) },
                     onOpenAccessibilitySettings = { openAccessibilitySettings() },
                     onBufferMsChange = { ms -> usbDacManager.setBufferDurationMs(ms) },
                     onClearLogs = { usbDacManager.clearLogs() },
@@ -230,6 +237,30 @@ class MainActivity : ComponentActivity() {
                     }
                 )
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleQuickSettingsAutoStartIntent(intent)
+    }
+
+    private fun handleQuickSettingsAutoStartIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra(EXTRA_QS_AUTO_START_BRIDGE, false) != true) return
+        intent.removeExtra(EXTRA_QS_AUTO_START_BRIDGE)
+        if (usbDacManager.bridgeState.value.active) return
+        usbDacManager.refreshDevicesQuietly()
+        val conn = usbDacManager.connectionState.value
+        if (conn is DacConnectionState.Connected || conn is DacConnectionState.ArmedStandby) {
+            requestStartAudioBridge()
+            return
+        }
+        val first = usbDacManager.discoveredDevices.value.firstOrNull() ?: return
+        usbDacManager.requestConnect(first.device)
+        val after = usbDacManager.connectionState.value
+        if (after is DacConnectionState.Connected || after is DacConnectionState.ArmedStandby) {
+            requestStartAudioBridge()
         }
     }
 
@@ -331,5 +362,9 @@ class MainActivity : ComponentActivity() {
         val cm = getSystemService(ClipboardManager::class.java)
         cm.setPrimaryClip(ClipData.newPlainText(label, text))
         Toast.makeText(this, toastMsg, Toast.LENGTH_SHORT).show()
+    }
+
+    companion object {
+        const val EXTRA_QS_AUTO_START_BRIDGE = "com.bitperfect.usbbridge.EXTRA_QS_AUTO_START_BRIDGE"
     }
 }

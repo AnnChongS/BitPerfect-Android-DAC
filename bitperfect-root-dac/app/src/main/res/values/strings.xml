@@ -5,4 +5,6 @@
     <string name="notif_channel_desc">Maintains exclusive libusb DAC connection and universal Bit-Perfect Hi-Res audio stream</string>
     <string name="notif_action_release">Release DAC</string>
     <string name="xposed_description">Universal 24-bit/192kHz in-process AudioTrack Bit-Perfect bridge for any music/audio app (bypasses Android AudioFlinger and 48kHz r_submix cap)</string>
+    <string name="qs_tile_bridge_label">BitPerfect Bridge</string>
+    <string name="qs_tile_game_label">40ms Game Mode</string>
 </resources>

@@ -47,6 +47,7 @@ import com.bitperfect.rootdac.root.XringAdspBypassHelper
 import com.bitperfect.rootdac.root.XringBypassState
 import com.bitperfect.rootdac.root.XringBypassStatus
 import com.bitperfect.rootdac.service.RootDacService
+import com.bitperfect.rootdac.tile.RootQsTileHelper
 import com.bitperfect.rootdac.ui.VolumeHudOverlay
 import com.bitperfect.rootdac.util.IssueLogSanitizer
 import kotlinx.coroutines.CoroutineScope
@@ -190,6 +191,10 @@ class RootDacManager(context: Context) {
         private const val AUTO_START_DEBOUNCE_MS = 2500L
         private const val KEY_VOLUME_KEY_ENABLED = "volume_key_takeover_enabled"
         private const val KEY_VOLUME_KEY_STEP_DB = "volume_key_step_db"
+        private const val KEY_SAFE_VOLUME_MEMORY_ENABLED = "dac_safe_volume_memory_enabled"
+        private const val KEY_DAC_VOLUME_PREFIX = "dac_vol_db_"
+        private const val DEFAULT_SAFE_STARTUP_VOLUME_DB = -20.0
+        private const val RHYTHM_GAME_BUFFER_MS = 40
         private const val ACTION_USB_PERMISSION = "com.bitperfect.rootdac.ACTION_USB_PERMISSION"
         private const val USB_AUDIO_SUBCLASS_CONTROL = 1
         private const val USB_AUDIO_SUBCLASS_STREAMING = 2
@@ -230,6 +235,17 @@ class RootDacManager(context: Context) {
     private var lastAutoStartTriggerElapsedMs: Long = 0L
 
     private val autoStartGuardLock = Any()
+
+    // Reentrant transition speaker-mute guard (eliminates 1-2s speaker leak during engine/rate/buffer switches)
+    private val transitionMuteLock = Any()
+    private var transitionMuteDepth: Int = 0
+    private var savedTransitionMusicVol: Int = -1
+
+    @Volatile
+    private var preGameEngineMode: RootCaptureEngineMode = RootCaptureEngineMode.LSPOSED_DIRECT
+
+    @Volatile
+    private var preGameBufferMs: Int = 300
 
     // Xiaomi XRING Root Kernel ADSP Bypass (debugfs audio_debug/audio_usb)
     @Volatile
@@ -342,6 +358,11 @@ class RootDacManager(context: Context) {
     )
     val volumeKeyStepDb: StateFlow<Double> = _volumeKeyStepDb.asStateFlow()
 
+    private val _safeVolumeMemoryEnabled = MutableStateFlow(
+        prefs.getBoolean(KEY_SAFE_VOLUME_MEMORY_ENABLED, true)
+    )
+    val safeVolumeMemoryEnabled: StateFlow<Boolean> = _safeVolumeMemoryEnabled.asStateFlow()
+
     val volumeKeyStatus: StateFlow<RootVolumeKeyStatus> = volumeKeyController.status
 
     private val _inAppVolumeHud = MutableStateFlow<VolumeHudState?>(null)
@@ -415,6 +436,7 @@ class RootDacManager(context: Context) {
                         appendLog(1, "KT", "检测到 USB 设备接入: ${dev?.let(::deviceDisplayName) ?: "unknown"}")
                     }
                     refreshDevices()
+                    RootQsTileHelper.requestUpdates(appContext)
                     if (!isBouncingXringAdsp) {
                         handleUsbDeviceAttached(dev, "hotplug_receiver")
                     }
@@ -440,6 +462,7 @@ class RootDacManager(context: Context) {
                         disconnect("USB DAC 已物理拔出", restoreXringStockAdsp = false)
                     }
                     refreshDevices()
+                    RootQsTileHelper.requestUpdates(appContext)
                     if (socProfile.vendor == SocVendor.XRING) {
                         scope.launch {
                             xringBypassHelper.armDirectBypassIfNeeded("USB 拔出后自动保持旁路就绪")
@@ -828,6 +851,68 @@ class RootDacManager(context: Context) {
         }
     }
 
+    /**
+     * Reentrant zero-leak guard for live engine / sample-rate / buffer transitions.
+     * Temporarily zeroes STREAM_MUSIC before tearing down the active capture policy/socket so
+     * audio never leaks out of the phone speaker during the 0.6-2.0s daemon restart gap.
+     */
+    private suspend fun <T> withTransitionSpeakerMute(
+        pauseBeforeTeardown: Boolean = false,
+        restoreDelayMs: Long = 60L,
+        block: suspend () -> T
+    ): T {
+        val (acquired, mutedNow) = synchronized(transitionMuteLock) {
+            val first = (transitionMuteDepth == 0)
+            transitionMuteDepth++
+            var didMute = false
+            if (first) {
+                val curVol = runCatching {
+                    audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+                }.getOrDefault(0)
+                if (curVol > 0) {
+                    savedTransitionMusicVol = curVol
+                    runCatching {
+                        audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0)
+                    }
+                    didMute = true
+                } else {
+                    savedTransitionMusicVol = -1
+                }
+            }
+            first to didMute
+        }
+        if (acquired && pauseBeforeTeardown) {
+            pauseExternalMediaPlayback()
+        }
+        if (acquired && (mutedNow || pauseBeforeTeardown)) {
+            delay(35L)
+        }
+        return try {
+            block()
+        } finally {
+            val volToRestore = synchronized(transitionMuteLock) {
+                transitionMuteDepth = (transitionMuteDepth - 1).coerceAtLeast(0)
+                if (transitionMuteDepth == 0) {
+                    val v = savedTransitionMusicVol
+                    savedTransitionMusicVol = -1
+                    v
+                } else {
+                    -1
+                }
+            }
+            if (volToRestore > 0) {
+                if (restoreDelayMs > 0L) delay(restoreDelayMs)
+                if (!_bridgeState.value.active && !pauseBeforeTeardown) {
+                    pauseExternalMediaPlayback()
+                    delay(80L)
+                }
+                runCatching {
+                    audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, volToRestore, 0)
+                }
+            }
+        }
+    }
+
     fun dumpSnifferDiagnosticSnapshot(onReady: ((String) -> Unit)? = null) {
         val t = NativeUsbAudioBridge.getTelemetry()
         val usbTopo = _discoveredDevices.value.firstOrNull()?.let { d ->
@@ -866,11 +951,107 @@ class RootDacManager(context: Context) {
         appendLog(1, "KT", "已切换捕获引擎 -> $modeLabel")
         if (_bridgeState.value.active) {
             scope.launch {
-                stopRootLoopbackBridgeInternal(updateServiceNotification = false, pauseMedia = false)
-                startBridgeWithActiveSessionInternal()
+                val switchingToLsp = (mode == RootCaptureEngineMode.LSPOSED_DIRECT)
+                withTransitionSpeakerMute(
+                    pauseBeforeTeardown = switchingToLsp,
+                    restoreDelayMs = if (switchingToLsp) 120L else 60L
+                ) {
+                    stopRootLoopbackBridgeInternal(updateServiceNotification = false, pauseMedia = false)
+                    startBridgeWithActiveSessionInternal()
+                }
+                RootQsTileHelper.requestUpdates(appContext)
             }
         } else {
             _bridgeState.update { it.copy(engineMode = mode) }
+            RootQsTileHelper.requestUpdates(appContext)
+        }
+    }
+
+    fun isRhythmGameModeActive(): Boolean {
+        return _engineMode.value == RootCaptureEngineMode.ROOT_SUBMIX_LOOPBACK &&
+            _bufferDurationMs.value <= LOW_LATENCY_THRESHOLD_MS
+    }
+
+    fun toggleRhythmGameMode() {
+        val enableGameMode = !isRhythmGameModeActive()
+        if (enableGameMode) {
+            preGameEngineMode = _engineMode.value
+            preGameBufferMs = _bufferDurationMs.value
+            loopbackBufferDurationMs = RHYTHM_GAME_BUFFER_MS
+            _engineMode.value = RootCaptureEngineMode.ROOT_SUBMIX_LOOPBACK
+            _bufferDurationMs.value = RHYTHM_GAME_BUFFER_MS
+            NativeUsbAudioBridge.setBufferDurationMs(RHYTHM_GAME_BUFFER_MS)
+            appendLog(1, "QS", "快捷磁贴：已开启音游 ${RHYTHM_GAME_BUFFER_MS}ms 低延迟模式 (Root 环回 · 恒定 PLL)")
+        } else {
+            val targetMode = if (preGameEngineMode == RootCaptureEngineMode.ROOT_SUBMIX_LOOPBACK &&
+                preGameBufferMs <= LOW_LATENCY_THRESHOLD_MS
+            ) {
+                RootCaptureEngineMode.LSPOSED_DIRECT
+            } else {
+                preGameEngineMode
+            }
+            val targetBufMs = if (targetMode == RootCaptureEngineMode.LSPOSED_DIRECT) {
+                lspBufferDurationMs.coerceIn(150, 600)
+            } else {
+                preGameBufferMs.coerceIn(150, 600)
+            }
+            _engineMode.value = targetMode
+            _bufferDurationMs.value = targetBufMs
+            NativeUsbAudioBridge.setBufferDurationMs(targetBufMs)
+            appendLog(
+                1,
+                "QS",
+                if (targetMode == RootCaptureEngineMode.LSPOSED_DIRECT) {
+                    "快捷磁贴：已切回 Hi-Fi 音乐模式 (LSPosed 直截 · ${targetBufMs}ms)"
+                } else {
+                    "快捷磁贴：已切回 Hi-Fi 音乐模式 (Root 环回 · ${targetBufMs}ms)"
+                }
+            )
+        }
+
+        if (_bridgeState.value.active) {
+            val switchingToLsp = (_engineMode.value == RootCaptureEngineMode.LSPOSED_DIRECT)
+            scope.launch {
+                withTransitionSpeakerMute(
+                    pauseBeforeTeardown = switchingToLsp,
+                    restoreDelayMs = if (switchingToLsp) 120L else 60L
+                ) {
+                    stopRootLoopbackBridgeInternal(updateServiceNotification = false, pauseMedia = false)
+                    startBridgeWithActiveSessionInternal()
+                }
+                RootQsTileHelper.requestUpdates(appContext)
+            }
+        } else {
+            _bridgeState.update { it.copy(engineMode = _engineMode.value) }
+            RootQsTileHelper.requestUpdates(appContext)
+        }
+    }
+
+    /**
+     * Quick Settings Tile one-tap bridge toggle.
+     * Returns true when handled silently in background; returns false only when USB permission
+     * requires opening MainActivity to display Android's USB permission dialog.
+     */
+    fun toggleBridgeFromTile(): Boolean {
+        if (_bridgeState.value.active) {
+            appendLog(1, "QS", "快捷磁贴：一键停止直通并保护防外放")
+            stopRootLoopbackBridge()
+            return true
+        }
+        if (activeSession != null) {
+            appendLog(1, "QS", "快捷磁贴：一键启动音频直通")
+            startRootLoopbackBridge()
+            return true
+        }
+        refreshDevicesQuietly()
+        val firstDev = _discoveredDevices.value.firstOrNull() ?: return true
+        return if (usbManager.hasPermission(firstDev.device)) {
+            appendLog(1, "QS", "快捷磁贴：自动接管 ${firstDev.displayName} 并启动直通")
+            startRootLoopbackBridge()
+            true
+        } else {
+            appendLog(1, "QS", "快捷磁贴：需要首次 USB 授权，正在拉起主界面...")
+            false
         }
     }
 
@@ -878,7 +1059,11 @@ class RootDacManager(context: Context) {
     // USB Discovery & XRING Root Kernel ADSP Bypass Preparation
     // -------------------------------------------------------------------------
 
-    fun refreshDevices() {
+    fun refreshDevicesQuietly() {
+        refreshDevices(silentLog = true)
+    }
+
+    fun refreshDevices(silentLog: Boolean = false) {
         val allUsbDevices = usbManager.deviceList.values
         val audioDevices = allUsbDevices
             .mapNotNull { dev ->
@@ -897,7 +1082,9 @@ class RootDacManager(context: Context) {
             .sortedBy { it.displayName }
 
         _discoveredDevices.value = audioDevices
-        appendLog(1, "KT", "扫描 USB 总线: 发现 ${audioDevices.size} 台 USB Audio DAC")
+        if (!silentLog) {
+            appendLog(1, "KT", "扫描 USB 总线: 发现 ${audioDevices.size} 台 USB Audio DAC")
+        }
     }
 
     fun requestConnect(device: UsbDevice) {
@@ -1138,6 +1325,7 @@ class RootDacManager(context: Context) {
                     "LSPosed Universal Direct · Waiting for playback"
                 }
                 RootDacService.updateStatus(appContext, waitText)
+                RootQsTileHelper.requestUpdates(appContext)
             } else {
                 NativeUsbAudioBridge.setDirectBurstMode(false)
                 val submix = _remoteSubmixProfile.value ?: specSniffer.probeRemoteSubmixProfile().also {
@@ -1294,6 +1482,7 @@ class RootDacManager(context: Context) {
             appendLog(1, "LSP", "✓ 锁频完成: $summary (Alt#${hwCfg.altSetting}, 音量=${"%.1f".format(_volumeDb.value)} dB)")
             RootDacService.updateStatus(appContext, summary)
             _telemetry.value = NativeUsbAudioBridge.getTelemetry()
+            RootQsTileHelper.requestUpdates(appContext)
             true
         }
     }
@@ -1313,6 +1502,53 @@ class RootDacManager(context: Context) {
         val (dacTargetRate, dacExactMatch) = session.profile.resolveDacSampleRate(captureRate)
         val exactRateMatch = submixNativeMatch && dacExactMatch
 
+        val needsTransitionMute = rootLoopbackPipeline.isRunning || transitionMuteDepth > 0
+        val setupPair: Pair<CaptureHardwareResult, ActiveCaptureConfig>? = if (needsTransitionMute) {
+            withTransitionSpeakerMute(pauseBeforeTeardown = false, restoreDelayMs = 60L) {
+                startRootSubmixPipelineLocked(
+                    targetUid = targetUid,
+                    dacTargetRate = dacTargetRate,
+                    lowLatency = lowLatency
+                )
+            }
+        } else {
+            startRootSubmixPipelineLocked(
+                targetUid = targetUid,
+                dacTargetRate = dacTargetRate,
+                lowLatency = lowLatency
+            )
+        }
+        val (hwCfg, capCfg) = setupPair ?: return false
+
+        val updated = _bridgeState.value.copy(
+            active = true,
+            engineMode = RootCaptureEngineMode.ROOT_SUBMIX_LOOPBACK,
+            captureScopeMode = _captureScopeMode.value,
+            targetUid = targetUid,
+            sourceSpec = sourceSpec,
+            sourceEncodingTag = capCfg.encodingName,
+            dacHardware = hwCfg,
+            captureConfig = capCfg,
+            isBitPerfectRateMatch = exactRateMatch,
+            submixRateCapped = submixRateCapped,
+            reconfigureCount = _bridgeState.value.reconfigureCount + 1,
+            statusMessage = "Root 环回运行中 · ${capCfg.sampleRate / 1000.0} kHz" +
+                if (lowLatency) " · 恒定低延迟" else ""
+        )
+        _bridgeState.value = updated
+
+        val summary = updated.formatPathSummary() ?: "Root 独占环回运行中"
+        RootDacService.updateStatus(appContext, summary)
+        _telemetry.value = NativeUsbAudioBridge.getTelemetry()
+        RootQsTileHelper.requestUpdates(appContext)
+        return true
+    }
+
+    private suspend fun startRootSubmixPipelineLocked(
+        targetUid: Int?,
+        dacTargetRate: Int,
+        lowLatency: Boolean
+    ): Pair<CaptureHardwareResult, ActiveCaptureConfig>? {
         NativeUsbAudioBridge.stopStream()
         rootLoopbackPipeline.stopCapture()
         NativeUsbAudioBridge.setDirectBurstMode(false)
@@ -1327,7 +1563,7 @@ class RootDacManager(context: Context) {
             val msg = "DAC 硬件时钟切换失败: ${err.message}"
             appendLog(3, "KT", msg)
             _bridgeState.update { it.copy(statusMessage = msg) }
-            return false
+            return null
         }
 
         lastAppliedVolumeDb = Double.NaN
@@ -1368,30 +1604,9 @@ class RootDacManager(context: Context) {
             appendLog(3, "KT", msg)
             NativeUsbAudioBridge.stopStream()
             _bridgeState.update { it.copy(statusMessage = msg) }
-            return false
+            return null
         }
-
-        val updated = _bridgeState.value.copy(
-            active = true,
-            engineMode = RootCaptureEngineMode.ROOT_SUBMIX_LOOPBACK,
-            captureScopeMode = _captureScopeMode.value,
-            targetUid = targetUid,
-            sourceSpec = sourceSpec,
-            sourceEncodingTag = capCfg.encodingName,
-            dacHardware = hwCfg,
-            captureConfig = capCfg,
-            isBitPerfectRateMatch = exactRateMatch,
-            submixRateCapped = submixRateCapped,
-            reconfigureCount = _bridgeState.value.reconfigureCount + 1,
-            statusMessage = "Root 环回运行中 · ${capCfg.sampleRate / 1000.0} kHz" +
-                if (lowLatency) " · 恒定低延迟" else ""
-        )
-        _bridgeState.value = updated
-
-        val summary = updated.formatPathSummary() ?: "Root 独占环回运行中"
-        RootDacService.updateStatus(appContext, summary)
-        _telemetry.value = NativeUsbAudioBridge.getTelemetry()
-        return true
+        return hwCfg to capCfg
     }
 
     fun stopRootLoopbackBridge() {
@@ -1445,6 +1660,7 @@ class RootDacManager(context: Context) {
             if (wasActive) {
                 appendLog(1, "KT", "已停止直通音频流，DAC 归位 Alt#0 待机态（已启用防外放保护）")
             }
+            RootQsTileHelper.requestUpdates(appContext)
         }
     }
 
@@ -1616,6 +1832,48 @@ class RootDacManager(context: Context) {
         )
     }
 
+    fun setSafeVolumeMemoryEnabled(enabled: Boolean) {
+        if (_safeVolumeMemoryEnabled.value == enabled) return
+        _safeVolumeMemoryEnabled.value = enabled
+        prefs.edit().putBoolean(KEY_SAFE_VOLUME_MEMORY_ENABLED, enabled).apply()
+        appendLog(
+            1,
+            "KT",
+            if (enabled) {
+                "小尾巴安全音量记忆已开启（按 VID:PID 记忆硬件音量 · 新小尾巴默认 ${"%.1f".format(DEFAULT_SAFE_STARTUP_VOLUME_DB)} dB 安全起音）"
+            } else {
+                "小尾巴安全音量记忆已关闭（后续接入默认 0.0 dB，换插高敏耳机请注意音量）"
+            }
+        )
+        if (enabled) {
+            activeSession?.let { persistVolumeForSession(it, _volumeDb.value) }
+        }
+    }
+
+    private fun resolveStartupVolumeDb(vidPid: String): Pair<Double, Boolean> {
+        if (!_safeVolumeMemoryEnabled.value) {
+            return 0.0 to false
+        }
+        val key = "$KEY_DAC_VOLUME_PREFIX$vidPid"
+        if (prefs.contains(key)) {
+            val saved = prefs.getFloat(key, DEFAULT_SAFE_STARTUP_VOLUME_DB.toFloat()).toDouble()
+            if (saved.isFinite()) {
+                val quantized = (Math.round(saved * 2.0) / 2.0).coerceIn(-80.0, 0.0)
+                return quantized to true
+            }
+        }
+        return DEFAULT_SAFE_STARTUP_VOLUME_DB to false
+    }
+
+    private fun persistVolumeForSession(session: ActiveUsbSession, db: Double) {
+        if (!_safeVolumeMemoryEnabled.value) return
+        if (!session.profile.hasHardwareVolume) return
+        if (!db.isFinite()) return
+        val vidPid = "%04X:%04X".format(session.device.vendorId, session.device.productId)
+        val quantized = (Math.round(db * 2.0) / 2.0).coerceIn(-80.0, 0.0)
+        prefs.edit().putFloat("$KEY_DAC_VOLUME_PREFIX$vidPid", quantized.toFloat()).apply()
+    }
+
     private suspend fun applyHardwareVolumeDb(db: Double) {
         volumeWriteMutex.withLock {
             val session = activeSession ?: return
@@ -1624,6 +1882,7 @@ class RootDacManager(context: Context) {
             val res = NativeUsbAudioBridge.setHardwareVolumeDb(db)
             if (res.isSuccess) {
                 lastAppliedVolumeDb = db
+                persistVolumeForSession(session, db)
             } else {
                 appendLog(2, "KT", "硬件音量写入失败: ${res.exceptionOrNull()?.message}")
             }
@@ -1663,6 +1922,7 @@ class RootDacManager(context: Context) {
                     }
                 }
             }
+            RootQsTileHelper.requestUpdates(appContext)
         }
     }
 
@@ -1703,6 +1963,7 @@ class RootDacManager(context: Context) {
                     }
                 }
             }
+            RootQsTileHelper.requestUpdates(appContext)
         }
     }
 
@@ -1736,7 +1997,8 @@ class RootDacManager(context: Context) {
             }
             appendLog(1, "KT", "正在接管 $name (fd=$fd)，执行 C++ $claimModeLog...")
 
-            val desiredVolDb = _volumeDb.value
+            val vidPid = "%04X:%04X".format(device.vendorId, device.productId)
+            val (desiredVolDb, wasRememberedVol) = resolveStartupVolumeDb(vidPid)
             val result = NativeUsbAudioBridge.openAndInspect(
                 fd = fd,
                 vendorId = device.vendorId,
@@ -1752,8 +2014,28 @@ class RootDacManager(context: Context) {
                     NativeUsbAudioBridge.setBufferDurationMs(_bufferDurationMs.value)
                     val initialTel = NativeUsbAudioBridge.getTelemetry()
                     _telemetry.value = initialTel
-                    _volumeDb.value = initialTel.volumeDb
-                    lastAppliedVolumeDb = initialTel.volumeDb
+                    if (result.profile.hasHardwareVolume) {
+                        val appliedDb = initialTel.volumeDb.coerceIn(
+                            result.profile.volumeMinDb ?: -60.0,
+                            result.profile.volumeMaxDb ?: 0.0
+                        )
+                        _volumeDb.value = appliedDb
+                        lastAppliedVolumeDb = appliedDb
+                        if (_safeVolumeMemoryEnabled.value) {
+                            appendLog(
+                                1,
+                                "KT",
+                                if (wasRememberedVol) {
+                                    "已恢复小尾巴 [$vidPid] 记忆音量: ${"%.1f".format(appliedDb)} dB"
+                                } else {
+                                    "首次接入小尾巴 [$vidPid]：已应用防炸耳安全起音 ${"%.1f".format(appliedDb)} dB"
+                                }
+                            )
+                        }
+                    } else {
+                        _volumeDb.value = 0.0
+                        lastAppliedVolumeDb = 0.0
+                    }
 
                     // On XRING, libusb_detach_kernel_driver triggers xr_audio_usb_disconnect which
                     // clears audio_usb back to 0. Re-arm 1 immediately so any future hotplug stays bypassed!
@@ -1778,6 +2060,7 @@ class RootDacManager(context: Context) {
                     syncVolumeKeyController()
                     startTelemetryPolling()
                     refreshDevices()
+                    RootQsTileHelper.requestUpdates(appContext)
                     if (autoStartBridgeAfterConnect) {
                         startBridgeWithActiveSessionInternal()
                     }
@@ -1831,6 +2114,7 @@ class RootDacManager(context: Context) {
             _connectionState.value = DacConnectionState.Disconnected
             _telemetry.value = StreamTelemetry()
             refreshDevices()
+            RootQsTileHelper.requestUpdates(appContext)
         }
     }
 
