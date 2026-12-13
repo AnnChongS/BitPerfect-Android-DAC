@@ -27,9 +27,11 @@ import com.bitperfect.usbbridge.i18n.AppLanguageManager
 import com.bitperfect.usbbridge.nativebridge.CaptureHardwareResult
 import com.bitperfect.usbbridge.nativebridge.DacProfile
 import com.bitperfect.usbbridge.nativebridge.InspectResult
+import com.bitperfect.usbbridge.nativebridge.NativeIsoThreadListener
 import com.bitperfect.usbbridge.nativebridge.NativeLogListener
 import com.bitperfect.usbbridge.nativebridge.NativeUsbAudioBridge
 import com.bitperfect.usbbridge.nativebridge.StreamTelemetry
+import com.bitperfect.usbbridge.platform.AudioPerformanceHintGuard
 import com.bitperfect.usbbridge.platform.SocCompatibilityProfile
 import com.bitperfect.usbbridge.platform.SocVendor
 import com.bitperfect.usbbridge.platform.UsbConnectionTopology
@@ -378,11 +380,20 @@ class UsbDacManager(context: Context) {
         appendLog(level, "SNIFF", msg)
     }
 
-    private val capturePipeline = AudioCapturePipeline { level, msg ->
+    private val adpfGuard = AudioPerformanceHintGuard(appContext) { level, msg ->
+        appendLog(level, "ADPF", msg)
+    }
+
+    private val capturePipeline = AudioCapturePipeline(
+        onCaptureThreadStarted = { tid -> adpfGuard.registerCaptureThread(tid) },
+        onHeartbeatWorkNs = { ns -> adpfGuard.reportWorkDurationNs(ns) }
+    ) { level, msg ->
         appendLog(level, "CAP", msg)
     }
 
-    // Strictly gated behind socProfile.useQualcommPalPreWarm (never started on XRING/Exynos/Dimensity/Tensor!)
+    // Qualcomm: pre-warms PAL_STREAM_DEEP_BUFFER before USB detach.
+    // Non-Qualcomm (Exynos/MTK/Tensor/XRING-Hub): started strictly AFTER libusb detaches snd-usb-audio
+    // as a zero-audibility ALLOW_CAPTURE_BY_NONE anti-freeze anchor against OEM App-Launch/Recents freeze!
     private val deepBufferGuard = DeepBufferKeepAliveGuard { level, msg ->
         appendLog(level, "PAL", msg)
     }
@@ -665,7 +676,11 @@ class UsbDacManager(context: Context) {
 
     fun start() {
         NativeUsbAudioBridge.setLogListener(nativeLogListener)
-        NativeUsbAudioBridge.setIsoThreadListener(null) // Pure Zero-Root architecture
+        NativeUsbAudioBridge.setIsoThreadListener(object : NativeIsoThreadListener {
+            override fun onIsoThreadStarted(tid: Int) {
+                adpfGuard.registerIsoThread(tid)
+            }
+        })
 
         // Configure crash-proof fsync() USB syscall trace & surface any prior incomplete trace
         val traceFile = File(appContext.filesDir, "last_usb_trace.txt")
@@ -1055,10 +1070,15 @@ class UsbDacManager(context: Context) {
         }
     }
 
-    private fun stopPalGuardIfNeeded() {
-        if (socProfile.useQualcommPalPreWarm) {
-            deepBufferGuard.stop()
+    private fun ensurePostClaimAntiFreezeAnchorIfNeeded() {
+        if (!socProfile.useQualcommPalPreWarm) {
+            deepBufferGuard.ensureStartedAsAntiFreezeAnchor()
         }
+    }
+
+    private fun stopPalGuardIfNeeded() {
+        deepBufferGuard.stop()
+        adpfGuard.release()
     }
 
     private fun isLowLatencyMode(): Boolean = _bufferDurationMs.value <= LOW_LATENCY_THRESHOLD_MS
@@ -1592,6 +1612,7 @@ class UsbDacManager(context: Context) {
                     _volumeDb.value = 0.0
                 }
                 NativeUsbAudioBridge.setBufferDurationMs(_bufferDurationMs.value)
+                ensurePostClaimAntiFreezeAnchorIfNeeded()
 
                 if (!_bridgeState.value.active) {
                     val idleTag = if (AppLanguageManager.isChinese(appContext)) "待机中" else "Standby"

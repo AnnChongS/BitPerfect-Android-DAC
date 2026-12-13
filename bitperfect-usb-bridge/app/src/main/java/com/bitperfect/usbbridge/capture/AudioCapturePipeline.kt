@@ -32,6 +32,8 @@ data class ActiveCaptureConfig(
  *  - Adaptive Hi-Fi (200ms buffer / 40ms pre-fill / 20ms chunks) & Rhythm-Game Low-Latency (60ms / 20ms / 10ms)
  */
 class AudioCapturePipeline(
+    private val onCaptureThreadStarted: ((Int) -> Unit)? = null,
+    private val onHeartbeatWorkNs: ((Long) -> Unit)? = null,
     private val onLog: (level: Int, msg: String) -> Unit
 ) {
     companion object {
@@ -156,7 +158,7 @@ class AudioCapturePipeline(
 
         val thread = Thread(
             {
-                captureLoop(finalRecord, finalCfg, onFatalError)
+                captureLoop(finalRecord, finalCfg, onCaptureThreadStarted, onHeartbeatWorkNs, onFatalError)
             },
             "BP_AudioCapture"
         )
@@ -193,6 +195,8 @@ class AudioCapturePipeline(
     private fun captureLoop(
         record: AudioRecord,
         cfg: ActiveCaptureConfig,
+        onCaptureThreadStarted: ((Int) -> Unit)?,
+        onHeartbeatWorkNs: ((Long) -> Unit)?,
         onFatalError: (String) -> Unit
     ) {
         val tid = Process.myTid()
@@ -201,6 +205,7 @@ class AudioCapturePipeline(
         } catch (_: Throwable) {
             // Standard non-root urgent audio priority
         }
+        onCaptureThreadStarted?.invoke(tid)
 
         val frameBytes = cfg.frameBytes
         // 10ms read chunks in low-latency rhythm-game mode, 20ms in standard Hi-Fi mode
@@ -263,6 +268,9 @@ class AudioCapturePipeline(
                             frameCount = framesRead,
                             captureFormatCode = NativeUsbAudioBridge.CAPTURE_FMT_FLOAT32_LE
                         )
+                        if (totalReads % 10L == 0L) {
+                            onHeartbeatWorkNs?.invoke(4_200_000L)
+                        }
 
                         if (totalReads <= 3L) {
                             val tel = NativeUsbAudioBridge.getTelemetry()

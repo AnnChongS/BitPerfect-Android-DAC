@@ -49,7 +49,7 @@ class DeepBufferKeepAliveGuard(
             onLog(1, "[PAL-GUARD] DEEP_BUFFER 保活音轨已在运行中 (IoHandle 保持非休眠态)")
             return true
         }
-        val started = startInternal()
+        val started = startInternal(antiFreezeLabel = false)
         if (started && preWarmMs > 0L) {
             onLog(
                 1,
@@ -61,7 +61,20 @@ class DeepBufferKeepAliveGuard(
         return started
     }
 
-    private fun startInternal(): Boolean {
+    /**
+     * Universal Non-Qualcomm post-claim Anti-Freeze anchor (Samsung Exynos FREECESS / SDHMS,
+     * MediaTek, Tensor, HyperOS millet). Started strictly AFTER libusb has already detached
+     * snd-usb-audio so OEM App-Launch / Recents boosters recognize this process as actively
+     * playing media audio and exempt it from 500-1500ms background cgroup freezes.
+     */
+    fun ensureStartedAsAntiFreezeAnchor(): Boolean {
+        if (running.get() && audioTrack?.playState == AudioTrack.PLAYSTATE_PLAYING) {
+            return true
+        }
+        return startInternal(antiFreezeLabel = true)
+    }
+
+    private fun startInternal(antiFreezeLabel: Boolean): Boolean {
         stop()
 
         val sampleRate = 48000
@@ -135,7 +148,11 @@ class DeepBufferKeepAliveGuard(
                         track.play()
                         onLog(
                             1,
-                            "[PAL-GUARD] DEEP_BUFFER 防休眠保活已启动 (48kHz, 15Hz-infrasonic, ALLOW_CAPTURE_BY_NONE, buf=${bufferBytes}B)"
+                            if (antiFreezeLabel) {
+                                "[ANTI-FREEZE] 全平台静音抗冻结保活音轨已启动 (48kHz, 15Hz-infrasonic, ALLOW_CAPTURE_BY_NONE, buf=${bufferBytes}B) · 豁免开应用/任务管理器冻结"
+                            } else {
+                                "[PAL-GUARD] DEEP_BUFFER 防休眠保活已启动 (48kHz, 15Hz-infrasonic, ALLOW_CAPTURE_BY_NONE, buf=${bufferBytes}B)"
+                            }
                         )
                         while (running.get()) {
                             val written = track.write(anchorChunk, 0, anchorChunk.size, AudioTrack.WRITE_BLOCKING)
