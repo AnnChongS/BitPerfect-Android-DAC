@@ -23,8 +23,8 @@ android {
         // Android 14 (API 34) - Android 17 (pure AIDL audio stack)
         minSdk = 34
         targetSdk = 36
-        versionCode = 33
-        versionName = "1.2.0-beta3"
+        versionCode = 34
+        versionName = "1.2.0"
 
         ndk {
             // Target physical Android 14-17 arm64-v8a devices
