@@ -106,6 +106,8 @@ class MainActivity : ComponentActivity() {
                 val engineMode by rootDacManager.engineMode.collectAsState()
                 val captureScopeMode by rootDacManager.captureScopeMode.collectAsState()
                 val autoStartBridgeOnUsbAttach by rootDacManager.autoStartBridgeOnUsbAttach.collectAsState()
+                val autoLaunchAppOnUsbAttach by rootDacManager.autoLaunchAppOnUsbAttach.collectAsState()
+                val autoLaunchApp by rootDacManager.autoLaunchApp.collectAsState()
                 val selectedApp by rootDacManager.selectedApp.collectAsState()
                 val trackedPlayer by rootDacManager.trackedPlayer.collectAsState()
                 val installedApps by rootDacManager.installedApps.collectAsState()
@@ -148,6 +150,8 @@ class MainActivity : ComponentActivity() {
                     engineMode = engineMode,
                     captureScopeMode = captureScopeMode,
                     autoStartBridgeOnUsbAttach = autoStartBridgeOnUsbAttach,
+                    autoLaunchAppOnUsbAttach = autoLaunchAppOnUsbAttach,
+                    autoLaunchApp = autoLaunchApp,
                     selectedApp = selectedApp,
                     trackedPlayer = trackedPlayer,
                     installedApps = installedApps,
@@ -178,6 +182,8 @@ class MainActivity : ComponentActivity() {
                     onConnectDevice = { rootDacManager.requestConnect(it.device) },
                     onDisconnect = { rootDacManager.disconnect() },
                     onToggleAutoStartBridge = { enabled -> rootDacManager.setAutoStartBridgeOnUsbAttach(enabled) },
+                    onToggleAutoLaunchApp = { enabled -> rootDacManager.setAutoLaunchAppOnUsbAttach(enabled) },
+                    onSelectAutoLaunchApp = { app -> rootDacManager.setAutoLaunchApp(app) },
                     onStartRootBridge = { rootDacManager.startRootLoopbackBridge() },
                     onStopRootBridge = { rootDacManager.stopRootLoopbackBridge() },
                     onSelectBridgeBitDepth = { bits -> rootDacManager.setPreferredBridgeBitDepth(bits) },

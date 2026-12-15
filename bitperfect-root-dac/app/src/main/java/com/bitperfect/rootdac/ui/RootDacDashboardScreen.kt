@@ -127,6 +127,11 @@ private val SINE_PRESETS = listOf(
 private val BUFFER_PRESETS_MS = listOf(40, 60, 150, 300, 400)
 private val VOLUME_STEP_PRESETS_DB = listOf(0.5, 1.0, 1.5, 2.0, 3.0)
 
+private enum class AppPickerPurpose {
+    SINGLE_APP_SCOPE,
+    AUTO_LAUNCH_APP
+}
+
 @Composable
 fun RootDacDashboardScreen(
     strings: RootDacStrings,
@@ -160,6 +165,8 @@ fun RootDacDashboardScreen(
     bufferDurationMs: Int,
     preferredBridgeBitDepth: Int,
     autoStartBridgeOnUsbAttach: Boolean,
+    autoLaunchAppOnUsbAttach: Boolean,
+    autoLaunchApp: InstalledAudioApp?,
     logs: List<LogEntry>,
     onToggleLanguage: () -> Unit,
     onSelectLanguagePref: (LanguagePref) -> Unit,
@@ -173,6 +180,8 @@ fun RootDacDashboardScreen(
     onConnectDevice: (DiscoveredUsbAudioDevice) -> Unit,
     onDisconnect: () -> Unit,
     onToggleAutoStartBridge: (Boolean) -> Unit,
+    onToggleAutoLaunchApp: (Boolean) -> Unit,
+    onSelectAutoLaunchApp: (InstalledAudioApp?) -> Unit,
     onStartRootBridge: () -> Unit,
     onStopRootBridge: () -> Unit,
     onSelectBridgeBitDepth: (Int) -> Unit,
@@ -192,7 +201,7 @@ fun RootDacDashboardScreen(
     onCopyReport: (String) -> Unit
 ) {
     var activeTab by remember { mutableIntStateOf(0) }
-    var showAppPickerDialog by remember { mutableStateOf(false) }
+    var activeAppPicker by remember { mutableStateOf<AppPickerPurpose?>(null) }
 
     Box(
         modifier = Modifier
@@ -242,10 +251,18 @@ fun RootDacDashboardScreen(
                     connectionState = connectionState,
                     bridgeActive = bridgeState.active,
                     autoStartBridgeOnUsbAttach = autoStartBridgeOnUsbAttach,
+                    autoLaunchAppOnUsbAttach = autoLaunchAppOnUsbAttach,
+                    autoLaunchApp = autoLaunchApp,
                     onRefreshDevices = onRefreshDevices,
                     onConnectDevice = onConnectDevice,
                     onDisconnect = onDisconnect,
-                    onToggleAutoStartBridge = onToggleAutoStartBridge
+                    onToggleAutoStartBridge = onToggleAutoStartBridge,
+                    onToggleAutoLaunchApp = onToggleAutoLaunchApp,
+                    onOpenAutoLaunchAppPicker = {
+                        if (installedApps.isEmpty()) onRefreshInstalledApps()
+                        activeAppPicker = AppPickerPurpose.AUTO_LAUNCH_APP
+                    },
+                    onClearAutoLaunchApp = { onSelectAutoLaunchApp(null) }
                 )
             }
 
@@ -268,17 +285,17 @@ fun RootDacDashboardScreen(
                         onSelectCaptureScopeMode(nextScope)
                         if (nextScope == CaptureScopeMode.SINGLE_APP && selectedApp == null) {
                             if (installedApps.isEmpty()) onRefreshInstalledApps()
-                            showAppPickerDialog = true
+                            activeAppPicker = AppPickerPurpose.SINGLE_APP_SCOPE
                         }
                     },
                     onOpenAppPicker = {
                         if (installedApps.isEmpty()) onRefreshInstalledApps()
-                        showAppPickerDialog = true
+                        activeAppPicker = AppPickerPurpose.SINGLE_APP_SCOPE
                     },
                     onStartBridge = {
                         if (captureScopeMode == CaptureScopeMode.SINGLE_APP && selectedApp == null) {
                             if (installedApps.isEmpty()) onRefreshInstalledApps()
-                            showAppPickerDialog = true
+                            activeAppPicker = AppPickerPurpose.SINGLE_APP_SCOPE
                         } else {
                             onStartRootBridge()
                         }
@@ -289,7 +306,7 @@ fun RootDacDashboardScreen(
                             onOpenPreferredPlayer()
                         } else {
                             if (installedApps.isEmpty()) onRefreshInstalledApps()
-                            showAppPickerDialog = true
+                            activeAppPicker = AppPickerPurpose.SINGLE_APP_SCOPE
                         }
                     }
                 )
@@ -359,18 +376,33 @@ fun RootDacDashboardScreen(
         }
     }
 
-    if (showAppPickerDialog) {
+    activeAppPicker?.let { purpose ->
+        val pickerTitle = if (purpose == AppPickerPurpose.AUTO_LAUNCH_APP) {
+            strings.pickerTitleAutoLaunch
+        } else {
+            strings.pickerTitle
+        }
+        val currentPkg = if (purpose == AppPickerPurpose.AUTO_LAUNCH_APP) {
+            autoLaunchApp?.packageName
+        } else {
+            selectedApp?.packageName
+        }
         AppPickerDialog(
             s = strings,
+            title = pickerTitle,
             installedApps = installedApps,
-            selectedPackageName = selectedApp?.packageName,
+            selectedPackageName = currentPkg,
             isScanning = isScanningApps,
             onRefresh = onRefreshInstalledApps,
             onSelectApp = { app ->
-                onSelectTargetApp(app)
-                showAppPickerDialog = false
+                if (purpose == AppPickerPurpose.AUTO_LAUNCH_APP) {
+                    onSelectAutoLaunchApp(app)
+                } else {
+                    onSelectTargetApp(app)
+                }
+                activeAppPicker = null
             },
-            onDismiss = { showAppPickerDialog = false }
+            onDismiss = { activeAppPicker = null }
         )
     }
 }
@@ -633,10 +665,15 @@ private fun UsbHardwareCard(
     connectionState: DacConnectionState,
     bridgeActive: Boolean,
     autoStartBridgeOnUsbAttach: Boolean,
+    autoLaunchAppOnUsbAttach: Boolean,
+    autoLaunchApp: InstalledAudioApp?,
     onRefreshDevices: () -> Unit,
     onConnectDevice: (DiscoveredUsbAudioDevice) -> Unit,
     onDisconnect: () -> Unit,
-    onToggleAutoStartBridge: (Boolean) -> Unit
+    onToggleAutoStartBridge: (Boolean) -> Unit,
+    onToggleAutoLaunchApp: (Boolean) -> Unit,
+    onOpenAutoLaunchAppPicker: () -> Unit,
+    onClearAutoLaunchApp: () -> Unit
 ) {
     SectionCard {
         Row(
@@ -830,6 +867,99 @@ private fun UsbHardwareCard(
                     uncheckedBorderColor = TileBorder
                 )
             )
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(TileBg)
+                .border(1.dp, TileBorder, RoundedCornerShape(12.dp))
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = s.autoLaunchAppTitle,
+                        color = if (autoStartBridgeOnUsbAttach) TextPrimary else TextSecondary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        lineHeight = 17.sp,
+                        style = TightTextStyle
+                    )
+                    Text(
+                        text = s.autoLaunchAppSub,
+                        color = TextSecondary,
+                        fontSize = 11.sp,
+                        lineHeight = 14.sp,
+                        style = TightTextStyle
+                    )
+                }
+                Switch(
+                    checked = autoLaunchAppOnUsbAttach,
+                    enabled = autoStartBridgeOnUsbAttach,
+                    onCheckedChange = { enabled ->
+                        onToggleAutoLaunchApp(enabled)
+                        if (enabled && autoLaunchApp == null) {
+                            onOpenAutoLaunchAppPicker()
+                        }
+                    },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Color(0xFF041A24),
+                        checkedTrackColor = CyanPrimary,
+                        uncheckedThumbColor = TextSecondary,
+                        uncheckedTrackColor = TileBorder,
+                        uncheckedBorderColor = TileBorder
+                    )
+                )
+            }
+
+            if (autoLaunchAppOnUsbAttach && autoStartBridgeOnUsbAttach) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    AppIconBadge(
+                        icon = autoLaunchApp?.icon,
+                        fallbackText = autoLaunchApp?.label?.take(1) ?: "?"
+                    )
+                    Text(
+                        text = autoLaunchApp?.label ?: s.autoLaunchAppUnset,
+                        color = if (autoLaunchApp != null) TextPrimary else TextSecondary,
+                        fontSize = 12.5.sp,
+                        fontWeight = if (autoLaunchApp != null) FontWeight.SemiBold else FontWeight.Normal,
+                        style = TightTextStyle,
+                        modifier = Modifier.weight(1f)
+                    )
+                    UniformButton(
+                        text = if (autoLaunchApp != null) s.btnChangeApp else s.btnPickApp,
+                        onClick = onOpenAutoLaunchAppPicker,
+                        height = 30.dp,
+                        style = BtnStyle.Secondary,
+                        modifier = Modifier.width(82.dp)
+                    )
+                    if (autoLaunchApp != null) {
+                        UniformButton(
+                            text = s.btnClear,
+                            onClick = onClearAutoLaunchApp,
+                            height = 30.dp,
+                            style = BtnStyle.Ghost,
+                            modifier = Modifier.width(64.dp)
+                        )
+                    }
+                }
+            }
         }
     }
 }
@@ -1343,6 +1473,7 @@ private fun AppIconBadge(
 @Composable
 private fun AppPickerDialog(
     s: RootDacStrings,
+    title: String = s.pickerTitle,
     installedApps: List<InstalledAudioApp>,
     selectedPackageName: String?,
     isScanning: Boolean,
@@ -1382,7 +1513,7 @@ private fun AppPickerDialog(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Text(
-                    text = s.pickerTitle,
+                    text = title,
                     color = TextPrimary,
                     fontSize = 15.sp,
                     fontWeight = FontWeight.Bold,
