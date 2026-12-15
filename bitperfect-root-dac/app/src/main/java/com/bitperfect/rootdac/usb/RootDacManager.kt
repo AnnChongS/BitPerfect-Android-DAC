@@ -50,6 +50,7 @@ import com.bitperfect.rootdac.service.RootDacService
 import com.bitperfect.rootdac.tile.RootQsTileHelper
 import com.bitperfect.rootdac.ui.VolumeHudOverlay
 import com.bitperfect.rootdac.util.IssueLogSanitizer
+import com.topjohnwu.superuser.Shell
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
@@ -59,7 +60,9 @@ import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.debounce
@@ -179,6 +182,11 @@ private data class ActiveUsbSession(
     val profile: DacProfile
 )
 
+sealed class UsbAutoStartOutcome {
+    data object Success : UsbAutoStartOutcome()
+    data class Failed(val reason: String) : UsbAutoStartOutcome()
+}
+
 @OptIn(FlowPreview::class)
 class RootDacManager(context: Context) {
 
@@ -188,6 +196,8 @@ class RootDacManager(context: Context) {
         private const val KEY_CAPTURE_SCOPE = "capture_scope_mode"
         private const val KEY_SELECTED_APP_PKG = "selected_app_pkg"
         private const val KEY_AUTO_START_ON_USB_ATTACH = "auto_start_bridge_on_usb_attach"
+        private const val KEY_AUTO_LAUNCH_ON_USB_ATTACH = "auto_launch_app_on_usb_attach"
+        private const val KEY_AUTO_LAUNCH_APP_PKG = "auto_launch_app_pkg"
         private const val AUTO_START_DEBOUNCE_MS = 2500L
         private const val KEY_VOLUME_KEY_ENABLED = "volume_key_takeover_enabled"
         private const val KEY_VOLUME_KEY_STEP_DB = "volume_key_step_db"
@@ -224,6 +234,9 @@ class RootDacManager(context: Context) {
 
     @Volatile
     private var pendingAutoStartBridge = false
+
+    @Volatile
+    private var pendingAutoLaunchAfterConnect = false
 
     @Volatile
     private var rootAccessConfirmed: Boolean = false
@@ -317,6 +330,21 @@ class RootDacManager(context: Context) {
         prefs.getBoolean(KEY_AUTO_START_ON_USB_ATTACH, true)
     )
     val autoStartBridgeOnUsbAttach: StateFlow<Boolean> = _autoStartBridgeOnUsbAttach.asStateFlow()
+
+    private val _autoLaunchAppOnUsbAttach = MutableStateFlow(
+        prefs.getBoolean(KEY_AUTO_LAUNCH_ON_USB_ATTACH, false)
+    )
+    val autoLaunchAppOnUsbAttach: StateFlow<Boolean> = _autoLaunchAppOnUsbAttach.asStateFlow()
+
+    private val _autoLaunchApp = MutableStateFlow<InstalledAudioApp?>(null)
+    val autoLaunchApp: StateFlow<InstalledAudioApp?> = _autoLaunchApp.asStateFlow()
+
+    private val _usbAutoStartOutcomes = MutableSharedFlow<UsbAutoStartOutcome>(
+        replay = 0,
+        extraBufferCapacity = 4,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
+    val usbAutoStartOutcomes: SharedFlow<UsbAutoStartOutcome> = _usbAutoStartOutcomes.asSharedFlow()
 
     private val _selectedApp = MutableStateFlow<InstalledAudioApp?>(null)
     val selectedApp: StateFlow<InstalledAudioApp?> = _selectedApp.asStateFlow()
@@ -414,13 +442,21 @@ class RootDacManager(context: Context) {
             }
             if (granted) {
                 val autoStart = pendingAutoStartBridge
+                val autoLaunch = pendingAutoLaunchAfterConnect
                 pendingAutoStartBridge = false
+                pendingAutoLaunchAfterConnect = false
                 appendLog(1, "KT", "USB 权限已授予: ${deviceDisplayName(device)}")
-                connectWithPermission(device, autoStartBridgeAfterConnect = autoStart)
+                connectWithPermission(
+                    device,
+                    autoStartBridgeAfterConnect = autoStart,
+                    triggeredByUsbAttach = autoLaunch
+                )
             } else {
                 pendingAutoStartBridge = false
+                pendingAutoLaunchAfterConnect = false
                 appendLog(2, "KT", "USB 权限被拒绝: ${deviceDisplayName(device)}")
                 _connectionState.value = DacConnectionState.Error("用户拒绝了 USB 授权")
+                _usbAutoStartOutcomes.tryEmit(UsbAutoStartOutcome.Failed("USB permission denied"))
             }
         }
     }
@@ -508,6 +544,7 @@ class RootDacManager(context: Context) {
         }
 
         restoreSavedSelectedApp()
+        restoreSavedAutoLaunchApp()
         refreshInstalledApps()
 
         appendLog(
@@ -610,14 +647,64 @@ class RootDacManager(context: Context) {
         if (activeSession != null && activeSession?.device?.deviceId == targetDevice.deviceId) {
             appendLog(1, "KT", "Auto-Start ($source): DAC already claimed, starting bridge...")
             scope.launch {
-                startBridgeWithActiveSessionInternal()
+                startBridgeWithActiveSessionInternal(triggeredByUsbAttach = true)
             }
         } else {
             appendLog(1, "KT", "Auto-Start ($source): claiming ${deviceDisplayName(targetDevice)} & starting bridge...")
             scope.launch {
-                val readyDev = prepareXringDeviceForConnect(targetDevice) ?: return@launch
-                requestConnectDirect(readyDev, autoStartBridge = true)
+                val readyDev = prepareXringDeviceForConnect(targetDevice) ?: run {
+                    _usbAutoStartOutcomes.tryEmit(UsbAutoStartOutcome.Failed("XRING prepare failed"))
+                    return@launch
+                }
+                requestConnectDirect(readyDev, autoStartBridge = true, triggeredByUsbAttach = true)
             }
+        }
+    }
+
+    fun setAutoLaunchAppOnUsbAttach(enabled: Boolean) {
+        if (_autoLaunchAppOnUsbAttach.value == enabled) return
+        _autoLaunchAppOnUsbAttach.value = enabled
+        prefs.edit().putBoolean(KEY_AUTO_LAUNCH_ON_USB_ATTACH, enabled).apply()
+        appendLog(1, "KT", "Auto-Launch App on USB Attach: ${if (enabled) "ON" else "OFF"}")
+    }
+
+    fun setAutoLaunchApp(app: InstalledAudioApp?) {
+        _autoLaunchApp.value = app
+        if (app == null) {
+            prefs.edit().remove(KEY_AUTO_LAUNCH_APP_PKG).apply()
+            appendLog(1, "KT", "Auto-Launch App cleared")
+        } else {
+            prefs.edit().putString(KEY_AUTO_LAUNCH_APP_PKG, app.packageName).apply()
+            appendLog(1, "KT", "Auto-Launch App set: ${app.label} (${app.packageName})")
+        }
+    }
+
+    fun isBridgeActive(): Boolean = activeSession != null && _bridgeState.value.active
+
+    fun resolveAutoLaunchPackageForUsbAttach(device: UsbDevice?): String? {
+        if (!_autoStartBridgeOnUsbAttach.value || !_autoLaunchAppOnUsbAttach.value) return null
+        if (_telemetry.value.sineRunning || isBouncingXringAdsp) return null
+        if (device != null && collectUniqueAudioInterfaces(device).isEmpty()) return null
+        val pkg = _autoLaunchApp.value?.packageName?.takeIf { it.isNotBlank() } ?: return null
+        return pkg.takeIf { appContext.packageManager.getLaunchIntentForPackage(it) != null }
+    }
+
+    fun launchPackageViaRoot(pkg: String, reason: String) {
+        scope.launch {
+            val launchIntent = appContext.packageManager.getLaunchIntentForPackage(pkg) ?: return@launch
+            val component = launchIntent.component?.flattenToShortString()
+            val cmd = if (!component.isNullOrBlank()) {
+                "cmd activity start-activity --user current -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n '$component' -f 0x10200000"
+            } else {
+                "monkey -p '$pkg' -c android.intent.category.LAUNCHER 1"
+            }
+            val res = Shell.cmd(cmd).exec()
+            val detail = (res.out + res.err).joinToString(" ").trim()
+            appendLog(
+                if (res.isSuccess) 1 else 2,
+                "KT",
+                "Auto-Launch ($reason): ${component ?: pkg} (rc=${res.code}) $detail"
+            )
         }
     }
 
@@ -732,6 +819,18 @@ class RootDacManager(context: Context) {
         }
     }
 
+    private fun restoreSavedAutoLaunchApp() {
+        val savedPkg = prefs.getString(KEY_AUTO_LAUNCH_APP_PKG, null)?.trim().orEmpty()
+        if (savedPkg.isNotEmpty()) {
+            val resolved = InstalledAppScanner.resolvePackageToApp(appContext, savedPkg)
+            if (resolved != null) {
+                _autoLaunchApp.value = resolved
+            } else {
+                prefs.edit().remove(KEY_AUTO_LAUNCH_APP_PKG).apply()
+            }
+        }
+    }
+
     fun refreshInstalledApps() {
         if (_isScanningApps.value) return
         scope.launch {
@@ -744,6 +843,13 @@ class RootDacManager(context: Context) {
                 if (!curSelPkg.isNullOrBlank()) {
                     scanned.firstOrNull { it.packageName == curSelPkg }?.let { fresh ->
                         _selectedApp.value = fresh
+                    }
+                }
+                val curAutoPkg = _autoLaunchApp.value?.packageName
+                    ?: prefs.getString(KEY_AUTO_LAUNCH_APP_PKG, null)
+                if (!curAutoPkg.isNullOrBlank()) {
+                    scanned.firstOrNull { it.packageName == curAutoPkg }?.let { fresh ->
+                        _autoLaunchApp.value = fresh
                     }
                 }
             } finally {
@@ -1094,12 +1200,21 @@ class RootDacManager(context: Context) {
         }
     }
 
-    private fun requestConnectDirect(device: UsbDevice, autoStartBridge: Boolean) {
+    private fun requestConnectDirect(
+        device: UsbDevice,
+        autoStartBridge: Boolean,
+        triggeredByUsbAttach: Boolean = false
+    ) {
         if (usbManager.hasPermission(device)) {
             appendLog(1, "KT", "已有 USB 权限: ${deviceDisplayName(device)}")
-            connectWithPermission(device, autoStartBridgeAfterConnect = autoStartBridge)
+            connectWithPermission(
+                device,
+                autoStartBridgeAfterConnect = autoStartBridge,
+                triggeredByUsbAttach = triggeredByUsbAttach
+            )
         } else {
             pendingAutoStartBridge = autoStartBridge
+            pendingAutoLaunchAfterConnect = triggeredByUsbAttach
             appendLog(1, "KT", "正在请求 USB 权限: ${deviceDisplayName(device)}...")
             _connectionState.value = DacConnectionState.RequestingPermission(deviceDisplayName(device))
             val explicitIntent = Intent(ACTION_USB_PERMISSION).setPackage(appContext.packageName)
@@ -1253,7 +1368,7 @@ class RootDacManager(context: Context) {
         }
     }
 
-    private suspend fun startBridgeWithActiveSessionInternal() {
+    private suspend fun startBridgeWithActiveSessionInternal(triggeredByUsbAttach: Boolean = false) {
         reconfigureMutex.withLock {
             if (activeSession == null) return@withLock
             NativeUsbAudioBridge.stopStream()
@@ -1394,6 +1509,14 @@ class RootDacManager(context: Context) {
                         }
                     }
                 }
+            }
+        }
+        if (triggeredByUsbAttach) {
+            val state = _bridgeState.value
+            if (state.active) {
+                _usbAutoStartOutcomes.tryEmit(UsbAutoStartOutcome.Success)
+            } else {
+                _usbAutoStartOutcomes.tryEmit(UsbAutoStartOutcome.Failed(state.statusMessage))
             }
         }
     }
@@ -1973,7 +2096,8 @@ class RootDacManager(context: Context) {
 
     private fun connectWithPermission(
         device: UsbDevice,
-        autoStartBridgeAfterConnect: Boolean = false
+        autoStartBridgeAfterConnect: Boolean = false,
+        triggeredByUsbAttach: Boolean = false
     ) {
         scope.launch {
             disconnectInternal("切换/重新接管 USB DAC", restoreXringStockAdsp = false)
@@ -1986,6 +2110,9 @@ class RootDacManager(context: Context) {
                 val msg = "UsbManager.openDevice() 返回 null ($name)"
                 appendLog(3, "KT", msg)
                 _connectionState.value = DacConnectionState.Error(msg)
+                if (triggeredByUsbAttach) {
+                    _usbAutoStartOutcomes.tryEmit(UsbAutoStartOutcome.Failed(msg))
+                }
                 return@launch
             }
 
@@ -2062,7 +2189,7 @@ class RootDacManager(context: Context) {
                     refreshDevices()
                     RootQsTileHelper.requestUpdates(appContext)
                     if (autoStartBridgeAfterConnect) {
-                        startBridgeWithActiveSessionInternal()
+                        startBridgeWithActiveSessionInternal(triggeredByUsbAttach = triggeredByUsbAttach)
                     }
                 }
                 is InspectResult.Failure -> {
@@ -2070,6 +2197,9 @@ class RootDacManager(context: Context) {
                     NativeUsbAudioBridge.close(restoreUnityVolume = false)
                     runCatching { connection.close() }
                     _connectionState.value = DacConnectionState.Error(result.error)
+                    if (triggeredByUsbAttach) {
+                        _usbAutoStartOutcomes.tryEmit(UsbAutoStartOutcome.Failed(result.error))
+                    }
                 }
             }
         }
