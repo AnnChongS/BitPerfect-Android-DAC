@@ -41,6 +41,9 @@ class RootVolumeKeyController(
 
     private val audioManager = appContext.getSystemService(AudioManager::class.java)
     private val modeExecutor = Executors.newSingleThreadExecutor()
+    private val daemonExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "BP_VolKeyCtrl").apply { isDaemon = true }
+    }
 
     private val _status = MutableStateFlow<RootVolumeKeyStatus>(RootVolumeKeyStatus.Standby)
     val status: StateFlow<RootVolumeKeyStatus> = _status.asStateFlow()
@@ -81,21 +84,27 @@ class RootVolumeKeyController(
     fun updateDesiredState(enabled: Boolean, dacHasHwVolume: Boolean) {
         if (!enabled) {
             desiredRunning = false
-            stopDaemon()
             _status.value = RootVolumeKeyStatus.Disabled
+            daemonExecutor.execute { stopDaemon() }
             return
         }
         if (!dacHasHwVolume) {
             desiredRunning = false
-            stopDaemon()
             _status.value = RootVolumeKeyStatus.Standby
+            daemonExecutor.execute { stopDaemon() }
             return
         }
         desiredRunning = true
-        if (!daemonRunning.get()) {
-            startDaemon()
-        } else {
-            syncActiveStateWithAudioMode(runCatching { audioManager.mode }.getOrDefault(AudioManager.MODE_NORMAL))
+        daemonExecutor.execute {
+            if (!desiredRunning) {
+                stopDaemon()
+                return@execute
+            }
+            if (!daemonRunning.get()) {
+                startDaemon()
+            } else {
+                syncActiveStateWithAudioMode(runCatching { audioManager.mode }.getOrDefault(AudioManager.MODE_NORMAL))
+            }
         }
     }
 
@@ -110,8 +119,8 @@ class RootVolumeKeyController(
 
     fun stopAll() {
         desiredRunning = false
-        stopDaemon()
         unregisterModeListener()
+        daemonExecutor.execute { stopDaemon() }
     }
 
     private fun startDaemon() {
@@ -148,6 +157,11 @@ class RootVolumeKeyController(
         stdinWriter = OutputStreamWriter(proc.outputStream, Charsets.UTF_8)
         daemonRunning.set(true)
         evdevReady = false
+
+        if (!desiredRunning) {
+            stopDaemon()
+            return
+        }
 
         stderrThread = Thread({
             try {
@@ -191,6 +205,7 @@ class RootVolumeKeyController(
     private fun handleDaemonLine(line: String) {
         when {
             line.startsWith("READY ") -> {
+                if (!desiredRunning) return
                 val rest = line.removePrefix("READY ").trim()
                 val summary = rest.substringAfter(' ', rest)
                 evdevReady = true
@@ -199,6 +214,7 @@ class RootVolumeKeyController(
                 syncActiveStateWithAudioMode(runCatching { audioManager.mode }.getOrDefault(AudioManager.MODE_NORMAL))
             }
             line.startsWith("ERR ") -> {
+                if (!desiredRunning) return
                 val code = line.removePrefix("ERR ").trim()
                 evdevReady = false
                 onLog(2, "Root 音量键 evdev 不可用 ($code)，已安全回退为仅应用前台生效（绝不锁死按键）")

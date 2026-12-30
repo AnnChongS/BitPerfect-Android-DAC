@@ -13,10 +13,14 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.BufferedInputStream
 import java.io.DataInputStream
+import java.io.DataOutputStream
 import java.io.EOFException
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.nio.ByteBuffer
@@ -65,7 +69,7 @@ data class LspConnectionStatus(
 )
 
 /**
- * Localhost (`127.0.0.1:39528`) Universal Multi-App Bit-Perfect TCP Receiver
+ * Localhost (`127.0.0.1:29528`) Universal Multi-App Bit-Perfect TCP Receiver
  * for [AppleMusicAudioTrackHook].
  *
  * Supports multiple simultaneously hooked LSPosed music/audio apps:
@@ -96,6 +100,14 @@ class LspDirectServer(
     private var activeStreamSocket: Socket? = null
 
     @Volatile
+    private var activeStreamLastPcmMs: Long = 0L
+
+    @Volatile
+    private var lastStreamSwitchMs: Long = 0L
+
+    private val streamSwitchMutex = Mutex()
+
+    @Volatile
     private var targetUidFilter: Int? = null
 
     private val _status = MutableStateFlow(LspConnectionStatus())
@@ -108,6 +120,8 @@ class LspDirectServer(
         targetUidFilter = uid?.takeIf { it > 0 }
         configuredFormat = null
         activeStreamSocket = null
+        activeStreamLastPcmMs = 0L
+        lastStreamSwitchMs = 0L
     }
 
     fun start(
@@ -118,14 +132,21 @@ class LspDirectServer(
         stop()
         targetUidFilter = targetUid?.takeIf { it > 0 }
 
+        var srv: ServerSocket? = null
         return try {
             val bindAddr = InetAddress.getByName(AppleMusicAudioTrackHook.BRIDGE_HOST)
-            val srv = ServerSocket(AppleMusicAudioTrackHook.BRIDGE_PORT, 8, bindAddr).apply {
+            // IMPORTANT: reuseAddress MUST be set on an unbound ServerSocket BEFORE bind(),
+            // otherwise Linux TIME_WAIT sockets after an app update/restart cause EADDRINUSE for 60s!
+            val boundSrv = ServerSocket().apply {
                 reuseAddress = true
+                bind(InetSocketAddress(bindAddr, AppleMusicAudioTrackHook.BRIDGE_PORT), 8)
             }
-            serverSocket = srv
+            srv = boundSrv
+            serverSocket = boundSrv
             configuredFormat = null
             activeStreamSocket = null
+            activeStreamLastPcmMs = 0L
+            lastStreamSwitchMs = 0L
             running.set(true)
             _status.value = LspConnectionStatus(listening = true)
 
@@ -138,7 +159,7 @@ class LspDirectServer(
             acceptJob = scope.launch {
                 while (isActive && running.get()) {
                     val client = try {
-                        srv.accept()
+                        boundSrv.accept()
                     } catch (_: Exception) {
                         if (!running.get()) break else continue
                     }
@@ -149,6 +170,7 @@ class LspDirectServer(
             }
             Result.success(Unit)
         } catch (e: Exception) {
+            runCatching { srv?.close() }
             running.set(false)
             _status.value = LspConnectionStatus(listening = false)
             Result.failure(e)
@@ -173,6 +195,8 @@ class LspDirectServer(
         activeClients.clear()
         configuredFormat = null
         activeStreamSocket = null
+        activeStreamLastPcmMs = 0L
+        lastStreamSwitchMs = 0L
         _status.value = LspConnectionStatus(listening = false)
 
         if (wasRunning) {
@@ -203,10 +227,12 @@ class LspDirectServer(
         val heapReadBuf = ByteArray(DIRECT_BUF_BYTES)
         var framesCounter = 0L
         var warnedMultichannel = false
+        var handshakeAckSent = false
         var lastHealthLogMs = SystemClock.elapsedRealtime()
 
         try {
             val input = DataInputStream(BufferedInputStream(socket.getInputStream(), 131072))
+            val output = DataOutputStream(socket.getOutputStream())
             while (running.get()) {
                 val magic = input.readInt()
                 if (magic != AppleMusicAudioTrackHook.PROTOCOL_MAGIC) {
@@ -234,12 +260,24 @@ class LspDirectServer(
                         val uid = parseMetaInt(meta, "uid", -1)
                         val proc = parseMetaStr(meta, "proc", AppleMusicAudioTrackHook.TARGET_PACKAGE)
                         val pkg = parseMetaStr(meta, "pkg", proc.substringBefore(':'))
+                        val hookVer = parseMetaStr(meta, "ver", "legacy")
                         val prev = activeClients.put(
                             socket,
                             LspClientInfo(pid = pid, uid = uid, packageName = pkg, processName = proc)
                         )
+                        if (!handshakeAckSent) {
+                            output.writeInt(AppleMusicAudioTrackHook.SERVER_ACK_MAGIC)
+                            output.flush()
+                            handshakeAckSent = true
+                        }
                         if (prev == null || prev.pid == 0) {
-                            onLog(1, "✓ LSPosed 钩子已握手连接: $pkg (PID=$pid, UID=$uid)")
+                            onLog(1, "✓ LSPosed 钩子已握手连接: $pkg (PID=$pid, UID=$uid, hook=v$hookVer)")
+                            if (hookVer != AppleMusicAudioTrackHook.HOOK_VERSION) {
+                                onLog(
+                                    2,
+                                    "⚠ 检测到 [$pkg] 仍在运行旧版 LSPosed 钩子 (v$hookVer != 当前 v${AppleMusicAudioTrackHook.HOOK_VERSION})，请强行停止 [$pkg] 或重启设备以加载新版钩子！"
+                                )
+                            }
                         }
                         refreshConnectionStatus()
                     }
@@ -292,28 +330,47 @@ class LspDirectServer(
                             1,
                             "[LSP] 收到 [$pkg] 音轨配置: ${evt.sourceBitDepth}-bit/${evt.sampleRate}Hz (${evt.encodingName}), 锚定路由=${evt.routeSummary}"
                         )
-                        val prevSocket = activeStreamSocket
-                        activeStreamSocket = socket
-                        if (!evt.sameHardwareSpec(configuredFormat) || prevSocket !== socket) {
-                            val ok = onPrepareHardwareForFormat(evt)
-                            if (ok) {
-                                configuredFormat = evt
+                        streamSwitchMutex.withLock {
+                            val nowMs = SystemClock.elapsedRealtime()
+                            val prevSocket = activeStreamSocket
+                            val otherOwnerActive = (prevSocket != null && prevSocket !== socket) &&
+                                (nowMs - activeStreamLastPcmMs) < 350L
+                            if (otherOwnerActive && (nowMs - lastStreamSwitchMs) < 600L) {
+                                onLog(1, "[LSP] 检测到多应用并发抢占防抖，保持当前独占音轨 (忽略 [$pkg] 瞬态切换)")
+                            } else {
+                                activeStreamSocket = socket
+                                lastStreamSwitchMs = nowMs
+                                activeStreamLastPcmMs = nowMs
+                                if (!evt.sameHardwareSpec(configuredFormat) || prevSocket !== socket) {
+                                    val ok = onPrepareHardwareForFormat(evt)
+                                    if (ok) {
+                                        configuredFormat = evt
+                                    }
+                                } else if (configuredFormat?.trackId != evt.trackId) {
+                                    configuredFormat = evt
+                                    NativeUsbAudioBridge.flushCaptureBuffer()
+                                }
+                                refreshConnectionStatus(activeFormat = evt)
                             }
-                        } else if (configuredFormat?.trackId != evt.trackId) {
-                            configuredFormat = evt
-                            NativeUsbAudioBridge.flushCaptureBuffer()
                         }
-                        refreshConnectionStatus(activeFormat = evt)
                     }
 
                     AppleMusicAudioTrackHook.MSG_FLUSH -> {
                         val reason = readStringPayload(input, payloadLen)
-                        val ownerSock = activeStreamSocket
-                        val cur = configuredFormat
-                        if ((ownerSock == null || ownerSock === socket) &&
-                            (cur == null || cur.trackId == 0 || cur.trackId == trackIdOrPid)
-                        ) {
-                            onFlushRequested(reason)
+                        streamSwitchMutex.withLock {
+                            val ownerSock = activeStreamSocket
+                            val cur = configuredFormat
+                            if ((ownerSock == null || ownerSock === socket) &&
+                                (cur == null || cur.trackId == 0 || cur.trackId == trackIdOrPid)
+                            ) {
+                                onFlushRequested(reason)
+                                if (reason.startsWith("pause") ||
+                                    reason.startsWith("stop") ||
+                                    reason.startsWith("release")
+                                ) {
+                                    activeStreamLastPcmMs = 0L
+                                }
+                            }
                         }
                     }
 
@@ -326,30 +383,64 @@ class LspDirectServer(
                             continue
                         }
 
+                        val nowMs = SystemClock.elapsedRealtime()
+                        val curOwner = activeStreamSocket
+                        if (curOwner != null && curOwner !== socket && (nowMs - activeStreamLastPcmMs) < 350L) {
+                            // Another LSPosed app is actively streaming: drain cleanly so secondary app
+                            // keeps 1.0x smooth video/audio timing with zero DAC ping-pong!
+                            skipFully(input, payloadLen)
+                            continue
+                        }
+
                         val curCfg = configuredFormat
-                        val prevSocket = activeStreamSocket
                         if (curCfg == null ||
-                            prevSocket !== socket ||
+                            activeStreamSocket !== socket ||
                             curCfg.sampleRate != sampleRate ||
                             curCfg.formatCode != formatCode
                         ) {
-                            activeStreamSocket = socket
-                            val autoEvt = LspSourceFormatEvent(
-                                sampleRate = sampleRate,
-                                formatCode = formatCode,
-                                sourceBitDepth = if (sourceBitDepth > 0) sourceBitDepth else 24,
-                                encodingName = formatCodeToName(formatCode),
-                                rawChannels = channels,
-                                trackId = trackIdOrPid,
-                                pid = clientInfo.pid,
-                                uid = clientInfo.uid,
-                                packageName = clientInfo.packageName.ifBlank { AppleMusicAudioTrackHook.TARGET_PACKAGE }
-                            )
-                            val ok = onPrepareHardwareForFormat(autoEvt)
-                            if (ok) {
-                                configuredFormat = autoEvt
-                                refreshConnectionStatus(activeFormat = autoEvt)
+                            val drainedByOther = streamSwitchMutex.withLock {
+                                val lockNow = SystemClock.elapsedRealtime()
+                                val ownerNow = activeStreamSocket
+                                if (ownerNow != null && ownerNow !== socket && (lockNow - activeStreamLastPcmMs) < 350L) {
+                                    true
+                                } else {
+                                    val cfgNow = configuredFormat
+                                    val needsPrep = cfgNow == null ||
+                                        ownerNow !== socket ||
+                                        cfgNow.sampleRate != sampleRate ||
+                                        cfgNow.formatCode != formatCode
+                                    activeStreamSocket = socket
+                                    if (ownerNow !== socket) {
+                                        lastStreamSwitchMs = lockNow
+                                    }
+                                    activeStreamLastPcmMs = lockNow
+                                    if (needsPrep) {
+                                        val autoEvt = LspSourceFormatEvent(
+                                            sampleRate = sampleRate,
+                                            formatCode = formatCode,
+                                            sourceBitDepth = if (sourceBitDepth > 0) sourceBitDepth else 24,
+                                            encodingName = formatCodeToName(formatCode),
+                                            rawChannels = channels,
+                                            trackId = trackIdOrPid,
+                                            pid = clientInfo.pid,
+                                            uid = clientInfo.uid,
+                                            packageName = clientInfo.packageName.ifBlank { AppleMusicAudioTrackHook.TARGET_PACKAGE }
+                                        )
+                                        val ok = onPrepareHardwareForFormat(autoEvt)
+                                        if (ok) {
+                                            configuredFormat = autoEvt
+                                            refreshConnectionStatus(activeFormat = autoEvt)
+                                        }
+                                    }
+                                    false
+                                }
                             }
+                            if (drainedByOther) {
+                                skipFully(input, payloadLen)
+                                continue
+                            }
+                        } else {
+                            activeStreamLastPcmMs = nowMs
                         }
 
                         val bps = bytesPerSample(formatCode)
@@ -375,11 +466,15 @@ class LspDirectServer(
                             val targetMs = NativeUsbAudioBridge.getTargetBufferMs().coerceIn(60, 600)
                             val throttleCeilingMs = (targetMs + 420).coerceIn(520, 920).toDouble()
                             var guardSpins = 0
-                            while (running.get() && guardSpins < 30) {
+                            while (running.get() && activeStreamSocket === socket && guardSpins < 30) {
                                 val bufMs = NativeUsbAudioBridge.getBufferedDurationMs()
                                 if (bufMs < throttleCeilingMs) break
                                 Thread.sleep(4L)
                                 guardSpins++
+                            }
+
+                            if (activeStreamSocket !== socket) {
+                                continue
                             }
 
                             directBuf.clear()
@@ -417,10 +512,17 @@ class LspDirectServer(
                     AppleMusicAudioTrackHook.MSG_DIAG_EVENT -> {
                         val detail = readStringPayload(input, payloadLen)
                         val bufMs = NativeUsbAudioBridge.getBufferedDurationMs()
-                        onLog(
-                            1,
-                            "[LSP-REKICK] 触发音轨无感唤醒 ($detail, SPSC=${"%.1f".format(bufMs)}ms)"
-                        )
+                        if (detail.startsWith("vclk-")) {
+                            onLog(
+                                1,
+                                "[LSP-VCLK] 已无缝接管为 1.0x 虚拟精密时钟直通 ($detail, SPSC=${"%.1f".format(bufMs)}ms)"
+                            )
+                        } else if (detail.isNotBlank()) {
+                            onLog(
+                                1,
+                                "[LSP-DIAG] $detail (SPSC=${"%.1f".format(bufMs)}ms)"
+                            )
+                        }
                     }
 
                     else -> {
@@ -437,6 +539,7 @@ class LspDirectServer(
             val removed = activeClients.remove(socket)
             if (activeStreamSocket === socket) {
                 activeStreamSocket = null
+                activeStreamLastPcmMs = 0L
             }
             runCatching { socket.close() }
             if (running.get() && removed != null && removed.pid > 0) {

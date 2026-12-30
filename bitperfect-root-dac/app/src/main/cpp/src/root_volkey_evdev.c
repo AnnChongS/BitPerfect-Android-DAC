@@ -152,16 +152,35 @@ static void write_event_all(int fd, const struct input_event *ev) {
     (void)ignored;
 }
 
+static void cancel_swallowed_for_inactive(ManagedInputDev *devs, int count) {
+    int any = 0;
+    for (int i = 0; i < count; ++i) {
+        if (devs[i].vol_up_swallowed == 1) {
+            devs[i].vol_up_swallowed = 2;
+            printf("UP UP\n");
+            any = 1;
+        }
+        if (devs[i].vol_down_swallowed == 1) {
+            devs[i].vol_down_swallowed = 2;
+            printf("UP DOWN\n");
+            any = 1;
+        }
+    }
+    if (any) {
+        fflush(stdout);
+    }
+}
+
 static void flush_swallowed_releases(ManagedInputDev *devs, int count) {
     for (int i = 0; i < count; ++i) {
-        if (devs[i].vol_up_swallowed) {
-            devs[i].vol_up_swallowed = 0;
+        if (devs[i].vol_up_swallowed == 1) {
             printf("UP UP\n");
         }
-        if (devs[i].vol_down_swallowed) {
-            devs[i].vol_down_swallowed = 0;
+        devs[i].vol_up_swallowed = 0;
+        if (devs[i].vol_down_swallowed == 1) {
             printf("UP DOWN\n");
         }
+        devs[i].vol_down_swallowed = 0;
     }
     fflush(stdout);
 }
@@ -427,7 +446,7 @@ Java_com_bitperfect_rootdac_root_RootVolumeKeyDaemon_nativeRunEvdevLoop(JNIEnv *
                             active = 1;
                         } else if (strcmp(stdin_buf, "ACTIVE 0") == 0) {
                             active = 0;
-                            flush_swallowed_releases(devs, dev_count);
+                            cancel_swallowed_for_inactive(devs, dev_count);
                         }
                         stdin_used = 0;
                     } else if (stdin_used + 1 < sizeof(stdin_buf)) {
@@ -508,10 +527,13 @@ Java_com_bitperfect_rootdac_root_RootVolumeKeyDaemon_nativeRunEvdevLoop(JNIEnv *
                             continue;
                         }
                     } else if (ev->value == 0) {
-                        if (*swallowed) {
+                        if (*swallowed != 0) {
+                            int prev = *swallowed;
                             *swallowed = 0;
-                            printf("UP %s\n", is_up ? "UP" : "DOWN");
-                            fflush(stdout);
+                            if (prev == 1) {
+                                printf("UP %s\n", is_up ? "UP" : "DOWN");
+                                fflush(stdout);
+                            }
                             continue;
                         } else {
                             write_event_all(devs[i].uinput_fd, ev);

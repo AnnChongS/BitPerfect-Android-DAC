@@ -140,7 +140,11 @@ object NativeUsbAudioBridge {
 
     private external fun nativeStartSineTest(sampleRate: Int, preferredBitDepth: Int): String
 
-    private external fun nativePrepareCaptureStream(sampleRate: Int, preferredBitDepth: Int): String
+    private external fun nativePrepareCaptureStream(
+        sampleRate: Int,
+        preferredBitDepth: Int,
+        sourceSampleRate: Int
+    ): String
 
     private external fun nativeFlushCaptureBuffer()
 
@@ -256,8 +260,12 @@ object NativeUsbAudioBridge {
         return parseSimpleOkResponse(nativeStartSineTest(sampleRate, preferredBitDepth))
     }
 
-    fun prepareCaptureStream(sampleRate: Int, preferredBitDepth: Int): Result<CaptureHardwareResult> {
-        val rawJson = nativePrepareCaptureStream(sampleRate, preferredBitDepth)
+    fun prepareCaptureStream(
+        sampleRate: Int,
+        preferredBitDepth: Int,
+        sourceSampleRate: Int = sampleRate
+    ): Result<CaptureHardwareResult> {
+        val rawJson = nativePrepareCaptureStream(sampleRate, preferredBitDepth, sourceSampleRate)
         return try {
             val root = JSONObject(rawJson)
             if (!root.optBoolean("ok", false)) {

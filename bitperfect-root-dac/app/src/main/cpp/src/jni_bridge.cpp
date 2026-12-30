@@ -359,7 +359,8 @@ Java_com_bitperfect_rootdac_nativebridge_NativeUsbAudioBridge_nativePrepareCaptu
     JNIEnv* env,
     jobject /*thiz*/,
     jint sampleRate,
-    jint preferredBitDepth
+    jint preferredBitDepth,
+    jint sourceSampleRate
 ) {
     std::lock_guard<std::mutex> lock(gEngineMutex);
     bitperfect::CaptureHardwareConfig cfg{};
@@ -367,6 +368,7 @@ Java_com_bitperfect_rootdac_nativebridge_NativeUsbAudioBridge_nativePrepareCaptu
     bool ok = globalEngine().prepareCaptureStream(
         static_cast<uint32_t>(sampleRate),
         static_cast<int>(preferredBitDepth),
+        static_cast<uint32_t>(sourceSampleRate > 0 ? sourceSampleRate : sampleRate),
         cfg,
         error
     );

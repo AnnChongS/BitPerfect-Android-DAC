@@ -55,6 +55,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.delay
@@ -73,6 +74,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.text.SimpleDateFormat
@@ -693,10 +695,12 @@ class RootDacManager(context: Context) {
         scope.launch {
             val launchIntent = appContext.packageManager.getLaunchIntentForPackage(pkg) ?: return@launch
             val component = launchIntent.component?.flattenToShortString()
-            val cmd = if (!component.isNullOrBlank()) {
-                "cmd activity start-activity --user current -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n '$component' -f 0x10200000"
+            val safeComponent = component?.replace("'", "'\"'\"'")
+            val safePkg = pkg.replace("'", "'\"'\"'")
+            val cmd = if (!safeComponent.isNullOrBlank()) {
+                "cmd activity start-activity --user current -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n '$safeComponent' -f 0x10200000"
             } else {
-                "monkey -p '$pkg' -c android.intent.category.LAUNCHER 1"
+                "monkey -p '$safePkg' -c android.intent.category.LAUNCHER 1"
             }
             val res = Shell.cmd(cmd).exec()
             val detail = (res.out + res.err).joinToString(" ").trim()
@@ -1007,13 +1011,15 @@ class RootDacManager(context: Context) {
                 }
             }
             if (volToRestore > 0) {
-                if (restoreDelayMs > 0L) delay(restoreDelayMs)
-                if (!_bridgeState.value.active && !pauseBeforeTeardown) {
-                    pauseExternalMediaPlayback()
-                    delay(80L)
-                }
-                runCatching {
-                    audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, volToRestore, 0)
+                withContext(NonCancellable) {
+                    if (restoreDelayMs > 0L) delay(restoreDelayMs)
+                    if (!_bridgeState.value.active && !pauseBeforeTeardown) {
+                        pauseExternalMediaPlayback()
+                        delay(80L)
+                    }
+                    runCatching {
+                        audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, volToRestore, 0)
+                    }
                 }
             }
         }
@@ -1562,7 +1568,8 @@ class RootDacManager(context: Context) {
             NativeUsbAudioBridge.setDirectBurstMode(true)
             val prepRes = NativeUsbAudioBridge.prepareCaptureStream(
                 sampleRate = dacTargetRate,
-                preferredBitDepth = desiredBits
+                preferredBitDepth = desiredBits,
+                sourceSampleRate = evt.sampleRate
             )
             val hwCfg = prepRes.getOrElse { err ->
                 val msg = "DAC 硬件时钟切换失败: ${err.message}"

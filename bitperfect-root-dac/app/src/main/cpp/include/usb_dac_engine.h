@@ -1,5 +1,6 @@
 #pragma once
 
+#include "hifi_resampler.h"
 #include "pcm_converter.h"
 #include "spsc_ring_buffer.h"
 #include "uac_types.h"
@@ -57,10 +58,14 @@ public:
     bool startSineTest(uint32_t sampleRate, int preferredBitDepth, std::string& outError);
 
     // Phase 3: Prepare DAC for live AudioPlaybackCapture bridge:
-    //   Stop URBs -> Clear SPSC -> Switch AltSetting & ClockSource (+verify) -> Arm 50% pre-fill gate
+    //   Stop URBs -> Clear SPSC -> Switch AltSetting & ClockSource (+verify) -> Arm pre-fill gate.
+    //   If `sourceSampleRate != 0 && sourceSampleRate != sampleRate` (e.g., 44.1 kHz song on a
+    //   48 kHz-only UAC 1.0 dongle), enables the 32-tap Blackman-Harris Hi-Fi fallback resampler;
+    //   otherwise 100% bypassed for strict 1:1 Bit-Perfect pass-through.
     bool prepareCaptureStream(
         uint32_t sampleRate,
         int preferredBitDepth,
+        uint32_t sourceSampleRate,
         CaptureHardwareConfig& outConfig,
         std::string& outError
     );
@@ -190,6 +195,8 @@ private:
     uac::PcmFormat captureDacFormat_ = uac::PcmFormat::Unknown;
     uint8_t captureDacChannels_ = 2;
     uint32_t captureSampleRate_ = 0;
+    HiFiStereoResampler resampler_;
+    std::vector<float> resampledFloatBuf_;
     std::vector<uint8_t> captureScratch_;
     std::atomic<uint64_t> driftInsertedFrames_{0};
     std::atomic<uint64_t> driftDroppedFrames_{0};
@@ -199,6 +206,7 @@ private:
     std::atomic<double> peakDbfs_{-120.0};
     size_t driftFrameBudget_{0};
     bool prevBlockHadAudio_{false};
+    bool burstLowRecovering_{false};
 
     std::atomic<int> bufferDurationMs_{300};
     std::atomic<double> currentVolumeDb_{0.0};

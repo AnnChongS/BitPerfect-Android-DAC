@@ -10,12 +10,16 @@ import androidx.lifecycle.lifecycleScope
 import com.bitperfect.rootdac.usb.UsbAutoStartOutcome
 import com.topjohnwu.superuser.Shell
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
 class UsbAttachTrampolineActivity : ComponentActivity() {
+
+    private var attachJob: Job? = null
+    private var attachSeq: Int = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -31,6 +35,10 @@ class UsbAttachTrampolineActivity : ComponentActivity() {
     }
 
     private fun handleAttach(attachIntent: Intent?) {
+        attachJob?.cancel()
+        attachJob = null
+        val seq = ++attachSeq
+
         val device = attachIntent?.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
         val rootDacManager = (application as BitPerfectRootApp).rootDacManager
         val targetPkg = rootDacManager.resolveAutoLaunchPackageForUsbAttach(device)
@@ -40,6 +48,7 @@ class UsbAttachTrampolineActivity : ComponentActivity() {
         }
 
         Shell.getShell { shell ->
+            if (seq != attachSeq || isFinishing || isDestroyed) return@getShell
             if (!shell.isRoot) {
                 openMainActivityAndFinish(attachIntent)
                 return@getShell
@@ -50,7 +59,8 @@ class UsbAttachTrampolineActivity : ComponentActivity() {
                 return@getShell
             }
 
-            lifecycleScope.launch {
+            attachJob?.cancel()
+            attachJob = lifecycleScope.launch {
                 val outcome = withTimeoutOrNull(6000L) {
                     val outcomeDeferred = async(start = CoroutineStart.UNDISPATCHED) {
                         rootDacManager.usbAutoStartOutcomes.first()
@@ -63,6 +73,7 @@ class UsbAttachTrampolineActivity : ComponentActivity() {
                         outcomeDeferred.await()
                     }
                 }
+                if (seq != attachSeq || isFinishing || isDestroyed) return@launch
                 if (outcome is UsbAutoStartOutcome.Success || rootDacManager.isBridgeActive()) {
                     launchTargetAppAndFinish(targetPkg, attachIntent)
                 } else {
